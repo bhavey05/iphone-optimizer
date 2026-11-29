@@ -1,0 +1,42 @@
+[build-system]
+requires = ["hatchling>=1.25,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "iphone-optimizer"
+version = "0.1.0"
+description = "Data-driven iPhone Home Screen optimizer with Biome launch-friction telemetry and hybrid Wi-Fi/USB Lockdown + iPhone Mirroring execution (CLI + MCP)."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "pydantic>=2.9,<3",
+    "mcp>=1.9,<2",
+    "typer>=0.12,<1",
+    "rich>=13.9,<15",
+]
+
+[project.urls]
+Homepage = "https://github.com/bhavey05/iphone-optimizer"
+Repository = "https://github.com/bhavey05/iphone-optimizer"
+Issues = "https://github.com/bhavey05/iphone-optimizer/issues"
+
+[project.optional-dependencies]
+lockdown = [
+    "pymobiledevice3>=4.14,<12",
+]
+dev = [
+    "pytest>=8.3,<9",
+    "pytest-asyncio>=0.24,<1",
+]
+
+[project.scripts]
+iphone-opt = "iphone_optimizer.cli:app"
+iphone-opt-mcp = "iphone_optimizer.mcp_server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/iphone_optimizer"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
