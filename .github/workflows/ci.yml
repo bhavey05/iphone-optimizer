@@ -1,0 +1,67 @@
+name: Test and package
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        python: ["3.11", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.8.0"
+          enable-cache: true
+      - run: echo "UV_PYTHON=$pythonLocation/bin/python" >> "$GITHUB_ENV"
+      - run: uv sync --locked --all-extras
+      - run: uvx ruff check --select F,E9 src tests scripts macos
+      - run: uv run --no-sync pytest -q
+      - run: uv build --no-sources
+      - run: uvx twine check --strict dist/*.whl dist/*.tar.gz
+      - name: Test the distributed CLI and MCP server without optional extras
+        run: uv run --isolated --no-project --with dist/*.whl python -I scripts/check_wheel.py
+      - name: Check tag and create checksums
+        working-directory: dist
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test -f "iphone_optimizer-${GITHUB_REF_NAME#v}-py3-none-any.whl"
+          fi
+          shasum -a 256 *.whl *.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        if: matrix.python == '3.14'
+        with:
+          name: iphone-optimizer-dist
+          path: dist/
+          if-no-files-found: error
+
+  desktop:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.8.0"
+      - run: bash scripts/build_macos.sh --local
+      - run: build/mac-env/bin/python scripts/prepare_site.py --local
+      - name: Verify the local download without publishing it
+        working-directory: dist/macos
+        run: shasum -a 256 -c *-local.dmg.sha256

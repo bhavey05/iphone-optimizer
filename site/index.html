@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>iPhone Optimizer &mdash; A Home Screen built around you</title>
+  <meta name="description" content="A free Mac app that turns synced Screen Time history into an iPhone Home Screen plan. Preview your Dock, folders and widgets before making changes.">
+  <meta name="theme-color" content="#fbfbf6">
+  <meta name="referrer" content="no-referrer">
+  <link rel="icon" href="Brand.png">
+  <link rel="preload" href="fonts/manrope-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="style.css">
+  <script src="demo.js" defer></script>
+</head>
+<body id="top">
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="star" viewBox="0 0 48 48"><path d="M24 0C26 17 31 22 48 24C31 26 26 31 24 48C22 31 17 26 0 24C17 22 22 17 24 0Z"/></symbol>
+    <symbol id="apple" viewBox="0 0 24 24"><path d="M17.1 12.7c0-2 1.1-3.6 2.8-4.6-1-1.5-2.8-2.5-4.7-2.5-1.9-.1-3.2 1.1-4.1 1.1-.9 0-2.2-1-3.8-1C4.1 5.7 1.5 8.5 1.5 13c0 2.7 1 5.5 2.3 7.4 1.1 1.6 2.1 3 3.7 3s2.2-1 4.1-1c1.8 0 2.4 1 4.1 1 1.6 0 2.6-1.5 3.6-3 1-1.3 1.6-2.9 1.7-3-2.4-1.1-3.9-2.6-3.9-4.7zM15.8.4c-1.3.1-2.8.9-3.7 2-.8 1-1.5 2.3-1.3 3.6 1.4.1 2.8-.7 3.7-1.8.9-1 1.5-2.4 1.3-3.8z"/></symbol>
+    <symbol id="github" viewBox="0 0 24 24"><path d="M12 .7a11.6 11.6 0 0 0-3.7 22.6c.6.1.8-.3.8-.6v-2.3c-3.2.7-3.9-1.4-3.9-1.4-.5-1.3-1.3-1.7-1.3-1.7-1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1 1.8 2.8 1.3 3.4 1 .1-.8.4-1.3.7-1.6-2.6-.3-5.3-1.3-5.3-5.7 0-1.3.4-2.3 1.2-3.1-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.2 1.2a11.2 11.2 0 0 1 5.8 0c2.2-1.5 3.2-1.2 3.2-1.2.6 1.7.2 2.9.1 3.2.8.8 1.2 1.8 1.2 3.1 0 4.4-2.7 5.4-5.3 5.7.4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A11.6 11.6 0 0 0 12 .7z"/></symbol>
+  </svg>
+  <header class="wrap">
+    <a class="brand" href="#top"><img src="Brand.png" width="38" height="38" alt="">iPhone Optimizer</a>
+    <nav aria-label="About the app"><a href="#how">How it works</a><a href="#privacy">Privacy</a><a href="#faq">FAQ</a></nav>
+    <a class="source" href="https://github.com/bhavey05/iphone-optimizer"><svg aria-hidden="true"><use href="#github"/></svg> GitHub <span aria-hidden="true">&nearr;</span></a>
+  </header>
+  <main>
+    <section class="hero wrap">
+      <div class="pitch">
+        <p class="eyebrow"><svg aria-hidden="true"><use href="#star"/></svg> Free &amp; open source</p>
+        <h1>Your apps,<br>in the <em>right <br>place.</em></h1>
+        <p class="lead">Turn your Screen Time history into an iPhone Home Screen that fits your routine. Preview every change from your Mac.</p>
+        <div class="actions">
+          <a class="primary" data-download href="https://github.com/bhavey05/iphone-optimizer/releases"><svg aria-hidden="true"><use href="#apple"/></svg><span>View Mac releases</span></a>
+          <button id="try" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M10 7.5 17 12l-7 4.5Z"/></svg>Try the demo</button>
+        </div>
+        <p class="requirements">macOS 15+ &nbsp;&middot;&nbsp; Apple silicon &nbsp;&middot;&nbsp; <span data-status>Coming soon</span></p>
+      </div>
+
+      <div class="playground" id="demo" role="group" aria-label="Interactive example with fictional data">
+        <div class="orbits" aria-hidden="true"></div>
+        <svg class="spark" viewBox="0 0 82 82" aria-hidden="true"><use href="#star" width="55" height="55" y="13"/><use href="#star" width="25" height="25" x="49"/></svg>
+        <div class="phone" aria-label="Sample iPhone Home Screen">
+          <div class="display">
+            <div class="statusbar" aria-hidden="true">9:41 <b></b><svg viewBox="0 0 42 12"><path d="M1 10V8h2v2zm3 0V6h2v4zm3 0V4h2v6zm3 0V2h2v8zm6-6q5-5 10 0l-5 6z"/><rect x="29" y="3" width="11" height="6" rx="1.5"/></svg></div>
+            <div class="widgets">
+              <div class="calendar"><small>MONDAY</small><strong>12</strong><span>Team sync<br><time>2:00 PM</time></span></div>
+              <div class="weather"><small>Cupertino</small><strong>68&deg;</strong><svg viewBox="0 0 32 23" aria-hidden="true"><circle cx="22" cy="9" r="8" fill="#ffdf57"/><path d="M5 22a5 5 0 0 1-1-10 8 8 0 0 1 16 1 5 5 0 1 1 2 9Z"/></svg>Partly cloudy</div>
+            </div>
+            <div class="grid"></div>
+            <div class="dots" aria-hidden="true"></div>
+            <div class="dock"></div>
+          </div>
+        </div>
+        <div class="tip" aria-live="polite"><span class="tile"></span><div><strong></strong><small></small></div></div>
+        <svg class="arrow" viewBox="0 0 98 72" aria-hidden="true"><path d="M9 12c-4 48 35 62 80 35M65 44l26 2-14 20"/></svg>
+        <div class="switch" aria-label="Compare sample layouts" role="group">
+          <button data-mode="before" aria-pressed="false">Before</button>
+          <button data-mode="after" aria-pressed="true"><svg aria-hidden="true"><use href="#star"/></svg>Optimized</button>
+        </div>
+        <small class="hint">Sample layout &middot; Select an app to see why</small>
+      </div>
+    </section>
+
+    <section id="how">
+      <div class="wrap walkthrough">
+        <div>
+          <p class="eyebrow">How it works</p>
+          <h2>A shorter route to <em>your&nbsp;apps.</em></h2>
+          <ol>
+            <li><h3>Connect Screen Time</h3>Share activity across your iPhone and Mac. Allow Full Disk Access so the Mac app can read synced launch history.</li>
+            <li><h3>Make the layout yours</h3>Choose a week or a month of history. Keep apps out of the Dock, reserve space for widgets, or leave distractions in App Library.</li>
+            <li><h3>Review, then decide</h3>Follow the plan manually or connect a trusted iPhone. Confirm to back up and replace the layout. Add widgets by hand.</li>
+          </ol>
+        </div>
+        <figure>
+          <img src="desktop.webp" width="1840" height="1416" loading="lazy" alt="The Mac app showing its sample Dock, Home Screen and setup controls">
+          <figcaption>iPhone Optimizer for macOS &nbsp;&middot;&nbsp; Sample data</figcaption>
+        </figure>
+      </div>
+    </section>
+    <section id="privacy" class="wrap details">
+      <div>
+        <p class="eyebrow"><svg aria-hidden="true"><use href="#star"/></svg> Privacy</p>
+        <h2>On your Mac.<br><em>Not our servers.</em></h2>
+        <p>The app looks at what you open, when, and how you got there. It doesn&rsquo;t need your messages, photos, or the contents of your apps. No sign-in, ads, or analytics.</p>
+      </div>
+      <div id="faq">
+        <details open><summary>Why Full Disk Access?</summary><p>macOS protects Screen Time files behind this broad permission. The app reads the synced App.InFocus stream for analysis. Try the sample without granting access, and revoke access in System Settings whenever you like.</p></details>
+        <details><summary>Do I need a cable?</summary><p>Not to make a plan. To apply one from the Mac, use a trusted USB connection or Finder Wi-Fi sync. Pairing for the first time may require USB. Use the same Apple Account on both devices.</p></details>
+        <details><summary>Will it delete apps?</summary><p>No. Applying replaces your Dock and pages. Apps not placed on the Home Screen remain in App Library. Existing widgets move to trailing pages. Add and stack any suggested widgets manually.</p></details>
+        <details><summary>Can I undo a layout change?</summary><p>Before applying, the Mac app stores an icon archive under <code>~/.iphone-optimizer/</code>. Open Backups, connect the original iPhone, and confirm Restore. Keep your own backup too: live editing is experimental and can vary across iOS versions.</p></details>
+        <details><summary>How do I install it?</summary><p>On a Mac with Apple silicon and macOS 15 or later, open the released disk image and drag iPhone Optimizer to Applications. No Terminal, Python, or subscription required. The iPhone itself doesn&rsquo;t need an app.</p></details>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap">
+    <a href="#top" class="brand"><img src="Brand.png" alt="" width="32" height="32">iPhone Optimizer</a>
+    <small>Independent software by Bhavey Jain. Not affiliated with Apple.</small>
+    <a href="https://github.com/bhavey05/iphone-optimizer/issues">Get help &nearr;</a>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,48 @@
+name: Publish landing page
+
+on:
+  workflow_dispatch:
+    inputs:
+      download:
+        description: Link a verified notarized release instead of showing the release list
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: macos-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Validate the release and stage the public download
+        if: inputs.download
+        run: python scripts/prepare_site.py --release
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: ${{ inputs.download && 'build/site-public' || 'site' }}
+  deploy:
+    runs-on: ubuntu-latest
+    needs: prepare
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - id: publish
+        uses: actions/deploy-pages@v4
