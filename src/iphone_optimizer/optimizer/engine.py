@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import Iterable
 
 from pydantic import BaseModel, Field
 
@@ -16,7 +15,7 @@ from ..model.layout import (
     WidgetSize,
     placed_bundle_ids,
 )
-from ..telemetry.biome import AppMetrics, BiomeSummary, LaunchSurface
+from ..telemetry.biome import BiomeSummary, LaunchSurface
 
 DEFAULT_DISTRACTION_BUNDLES: set[str] = {
     "com.reddit.Reddit",
@@ -70,7 +69,7 @@ WIDGET_CAPABLE_BUNDLES: dict[str, str] = {
 
 class OptimizerConfig(BaseModel):
     dock_size: int = 4
-    smart_stacks: int = 2
+    smart_stacks: int = Field(default=2, ge=0, le=2)
     keep_in_library: set[str] = Field(default_factory=lambda: set(DEFAULT_DISTRACTION_BUNDLES))
     exclude_from_dock: set[str] = Field(default_factory=set)
     pin_in_dock: list[str] = Field(default_factory=list)
@@ -146,7 +145,8 @@ class OptimizerEngine:
 
         # 2. Pick Smart Stacks (up to 2 small 2x2 stacks = 8 cells at top of Page 1)
         smart_stacks = self._build_smart_stacks(summary)
-        widget_slots = sum(s.size.slot_cost for s in smart_stacks)
+        # A single small stack still occupies two rows in the four-column grid.
+        widget_slots = 8 if smart_stacks else 0
         remaining_page1_slots = max(24 - widget_slots, 0)
 
         # 3. Build semantic folders for long-tail searched/grouped apps
@@ -287,26 +287,19 @@ class OptimizerEngine:
     def _build_smart_stacks(self, summary: BiomeSummary) -> list[SmartStackSpec]:
         if self.config.smart_stacks <= 0:
             return []
-        ranked = [
-            WIDGET_CAPABLE_BUNDLES[a.bundle_id]
-            for a in summary.widget_candidates
-            if a.bundle_id in WIDGET_CAPABLE_BUNDLES
+        ranked = list(dict.fromkeys(
+            WIDGET_CAPABLE_BUNDLES[a.bundle_id] for a in summary.widget_candidates
+            if a.bundle_id in WIDGET_CAPABLE_BUNDLES and a.bundle_id not in self.config.keep_in_library
+        ))
+        if self.config.smart_stacks == 1:
+            groups = [ranked[:3]]
+        else:
+            planning = {"Google Calendar", "Reminders", "Calendar", "Gmail"}
+            groups = [[w for w in ranked if w in planning][:2], [w for w in ranked if w not in planning][:3]]
+        return [
+            SmartStackSpec(slot_name=slot, size=WidgetSize.SMALL, widgets=widgets)
+            for slot, widgets in zip(("top_left", "top_right"), filter(None, groups))
         ]
-        # Ensure strong utility defaults when glance candidates are sparse
-        for fallback in ("Google Calendar", "Reminders", "Weather", "WHOOP", "Clock"):
-            if fallback not in ranked:
-                ranked.append(fallback)
-
-        # Group planning widgets on top-left and ambient/status widgets on top-right
-        planning = [w for w in ("Google Calendar", "Reminders", "Calendar", "Gmail") if w in ranked][:2]
-        status = [w for w in ranked if w not in planning][:3]
-
-        stacks: list[SmartStackSpec] = []
-        if planning:
-            stacks.append(SmartStackSpec(slot_name="top_left", size=WidgetSize.SMALL, widgets=planning))
-        if self.config.smart_stacks >= 2 and status:
-            stacks.append(SmartStackSpec(slot_name="top_right", size=WidgetSize.SMALL, widgets=status))
-        return stacks
 
     def _focus_hints(self, summary: BiomeSummary) -> list[str]:
         weekday_heavy = [

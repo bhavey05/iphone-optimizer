@@ -1,3 +1,5 @@
 """Data-driven iPhone Home Screen optimizer (Biome telemetry + Hybrid Lockdown/Mirroring)."""
 
-__version__ = "0.1.0"
+from importlib.metadata import version
+
+__version__ = version("iphone-optimizer")

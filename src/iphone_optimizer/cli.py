@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
+from functools import wraps
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import typer
+from pydantic import ValidationError
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from .executor.runner import DEFAULT_STATE_DIR, HybridExecutor
+from . import __version__
+from .demo import demo_plan
+from .executor.runner import DEFAULT_STATE_DIR, HybridExecutor, RunRecord, RunStatus
 from .optimizer.engine import OptimizationPlan
 from .service import (
     build_optimization_plan,
@@ -34,34 +39,77 @@ from .transports.negotiator import ExecutionMode, negotiate_transport
 
 app = typer.Typer(
     name="iphone-opt",
-    help="Data-driven iPhone Home Screen optimizer (Biome telemetry + Hybrid Wi-Fi/USB Lockdown & Mirroring).",
+    help="Organize your iPhone Home Screen. Start with `iphone-opt demo` (no permissions), then `iphone-opt setup`.",
     no_args_is_help=True,
 )
 console = Console()
 
 
-@app.command()
+@app.callback(invoke_without_command=True)
+def main(version: bool = typer.Option(False, "--version", is_eager=True, help="Print the installed version")) -> None:
+    if version:
+        typer.echo(f"iphone-opt {__version__}")
+        raise typer.Exit()
+
+
+def command(fn: Callable) -> Callable:
+    """Keep actionable command errors on stderr, including when stdout is JSON."""
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except (OSError, ValueError, RuntimeError) as exc:
+            message = str(exc)
+            if isinstance(exc, ValidationError):
+                message = "Invalid plan or options: " + exc.errors(include_input=False)[0]["msg"]
+            elif isinstance(exc, PermissionError) and "Biome" in str(exc):
+                message = "Screen Time access denied. Run `iphone-opt setup --open-settings` and restart your terminal."
+            typer.echo(f"Error: {message}", err=True)
+            raise typer.Exit(1) from exc
+
+    return app.command()(wrapped)
+
+
+@command
+def demo(as_json: bool = typer.Option(False, "--json", help="Emit the sample plan as JSON")) -> None:
+    """Preview an example layout offline. No phone, permissions, or personal data needed."""
+    sample = demo_plan()
+    if as_json:
+        typer.echo(sample.model_dump_json())
+        return
+    console.print("[bold cyan]Sample data[/bold cyan]  No device or Screen Time access used.")
+    _show_plan(sample)
+    console.print("\n[bold]Get your layout:[/bold] iphone-opt setup")
+
+
+@command
 def setup(
     open_settings: bool = typer.Option(False, "--open-settings", help="Open macOS Privacy panes (Full Disk Access, Screen Recording, Accessibility)"),
     client: Optional[str] = typer.Option(None, "--client", "-c", help=f"Print MCP config for client: {', '.join(SUPPORTED_CLIENTS)}"),
     all_clients: bool = typer.Option(False, "--all-clients", help="Print MCP config snippets for all supported AI harnesses"),
 ) -> None:
     """Guided onboarding: check macOS permissions, open Privacy panes, and print MCP configs for any harness."""
-    if open_settings:
-        opened = open_privacy_panes()
-        console.print(f"[green]Opened macOS System Settings panes:[/green] {', '.join(opened)}")
-
     if client:
-        console.print(Panel(Text(render_mcp_config(client)), title=f"MCP Setup: {client}"))
+        snippet = render_mcp_config(client)
+        if snippet.startswith("#"):
+            hint, snippet = snippet.split("\n", 1)
+            typer.echo(hint, err=True)
+        typer.echo(snippet)
         return
 
     if all_clients:
         for name in SUPPORTED_CLIENTS:
-            console.print(Panel(Text(render_mcp_config(name)), title=f"MCP Setup: {name}"))
+            typer.echo(f"\n# {name}\n{render_mcp_config(name)}")
         return
 
     caps = asyncio.run(probe_capabilities())
     steps = build_setup_checklist(caps)
+    if open_settings:
+        panes = ["full-disk-access"] if not caps.biome_available else ["screen-recording", "accessibility"]
+        opened = open_privacy_panes(panes)
+        if not opened:
+            raise RuntimeError("Could not open System Settings. Open Privacy & Security manually.")
+        typer.echo(f"Opened System Settings: {', '.join(opened)}")
 
     table = Table(title="iphone-optimizer Setup Checklist")
     table.add_column("Step")
@@ -69,25 +117,23 @@ def setup(
     table.add_column("Detail")
     for st in steps:
         badge = {"ok": "[green]OK[/green]", "action_needed": "[red]ACTION NEEDED[/red]", "optional": "[yellow]OPTIONAL[/yellow]"}[st.status]
-        table.add_row(st.title, badge, st.detail)
+        table.add_row(st.title, badge, Text(st.detail))
     console.print(table)
 
-    fixes = [st for st in steps if st.how_to_fix]
+    fixes = [st for st in steps if st.status == "action_needed"]
     if fixes:
-        console.print("\n[bold]Next steps to finish setup:[/bold]")
-        for i, st in enumerate(fixes, 1):
-            console.print(f"  {i}. [bold]{st.title}:[/bold] {st.how_to_fix}")
+        console.print(f"\n[bold]Next:[/bold] {fixes[0].how_to_fix}")
+        console.print("While you wait, try [bold]iphone-opt demo[/bold] without any permissions.")
     else:
-        console.print("\n[bold green]All setup checks passed![/bold green]")
+        console.print("\n[bold green]Ready to plan:[/bold green] iphone-opt plan --out layout.json")
+        console.print("[bold]Preview steps:[/bold] iphone-opt apply --plan layout.json")
+        if not (caps.has_mirror or caps.has_any_lockdown):
+            for st in steps:
+                if st.how_to_fix:
+                    console.print(f"[dim]Optional, for live edits:[/dim] {st.how_to_fix}")
 
-    console.print(
-        "\n[dim]Tip: run `iphone-opt setup --open-settings` to jump to macOS Privacy toggles, "
-        "or `iphone-opt setup --client <claude-code|claude-desktop|codex|cursor|windsurf|devin|vscode|generic>` "
-        "for copy-paste MCP config.[/dim]"
-    )
 
-
-@app.command()
+@command
 def doctor(as_json: bool = typer.Option(False, "--json", help="Emit JSON output")) -> None:
     """Check Biome telemetry, Wi-Fi/USB Lockdown discovery, and iPhone Mirroring readiness."""
     caps = asyncio.run(probe_capabilities())
@@ -101,7 +147,7 @@ def doctor(as_json: bool = typer.Option(False, "--json", help="Emit JSON output"
         rationale = str(exc)
 
     if as_json:
-        console.print_json(json.dumps({"capabilities": caps.model_dump(), "auto_mode": selected, "rationale": rationale}))
+        typer.echo(json.dumps({"capabilities": caps.model_dump(), "auto_mode": selected, "rationale": rationale}))
         return
 
     table = Table(title="iphone-optimizer Doctor")
@@ -111,7 +157,7 @@ def doctor(as_json: bool = typer.Option(False, "--json", help="Emit JSON output"
     table.add_row(
         "Biome App.InFocus",
         "[green]OK[/green]" if caps.biome_available else "[red]MISSING[/red]",
-        caps.biome_device_id or "Enable Share Across Devices + Full Disk Access",
+        caps.biome_device_id or caps.biome_error or "Enable Share Across Devices + Full Disk Access",
     )
     ld_detail = (
         ", ".join(f"{d.connection_type}:{d.udid[:8]}…" for d in caps.lockdown_devices)
@@ -126,7 +172,7 @@ def doctor(as_json: bool = typer.Option(False, "--json", help="Emit JSON output"
     table.add_row(
         "iPhone Mirroring (mirroir)",
         "[green]READY[/green]" if caps.has_mirror else "[red]NOT READY[/red]",
-        caps.mirror.summary,
+        Text(caps.mirror.summary),
     )
     table.add_row(
         "Auto Transport",
@@ -136,16 +182,16 @@ def doctor(as_json: bool = typer.Option(False, "--json", help="Emit JSON output"
     console.print(table)
 
 
-@app.command()
+@command
 def analyze(
-    days: int = typer.Option(30, "--days", "-d", help="Lookback window in days"),
-    top: int = typer.Option(15, "--top", "-n", help="Number of top apps to display"),
+    days: int = typer.Option(30, "--days", "-d", min=1, help="Lookback window in days"),
+    top: int = typer.Option(15, "--top", "-n", min=1, help="Number of top apps to display"),
     as_json: bool = typer.Option(False, "--json", help="Emit JSON output"),
 ) -> None:
     """Analyze synced iPhone Biome App.InFocus telemetry for launch-surface friction and widget candidates."""
     summary = analyze_biome(days=days)
     if as_json:
-        console.print_json(summary.model_dump_json())
+        typer.echo(summary.model_dump_json())
         return
 
     console.print(
@@ -190,12 +236,12 @@ def analyze(
         console.print(f"[bold]Top Glance / Widget Candidates:[/bold] {w_names}")
 
 
-@app.command()
+@command
 def plan(
-    days: int = typer.Option(30, "--days", "-d", help="Lookback window in days"),
+    days: int = typer.Option(30, "--days", "-d", min=1, help="Lookback window in days"),
     exclude_dock: list[str] = typer.Option([], "--exclude-dock", help="Bundle IDs to keep out of the Dock"),
     keep_hidden: list[str] = typer.Option([], "--keep-hidden", help="Extra bundle IDs to keep in App Library"),
-    smart_stacks: int = typer.Option(2, "--smart-stacks", help="Number of 2x2 Smart Stacks at top of Page 1"),
+    smart_stacks: int = typer.Option(2, "--smart-stacks", min=0, max=2, help="Maximum 2x2 Smart Stacks at top of Page 1"),
     out: Optional[Path] = typer.Option(None, "--out", "-o", help="Write plan JSON to file"),
     as_json: bool = typer.Option(False, "--json", help="Emit JSON output"),
 ) -> None:
@@ -209,9 +255,14 @@ def plan(
     if out:
         out.write_text(opt_plan.model_dump_json(indent=2))
     if as_json:
-        console.print_json(opt_plan.model_dump_json())
+        typer.echo(opt_plan.model_dump_json())
         return
+    _show_plan(opt_plan)
+    if out:
+        typer.echo(f"Preview these exact steps: iphone-opt apply --plan {shlex.quote(str(out))}")
 
+
+def _show_plan(opt_plan: OptimizationPlan) -> None:
     console.print(Panel(Text(opt_plan.ascii_preview), title="Proposed Optimized Page 1"))
     console.print(
         f"[bold green]Estimated impact:[/bold green] "
@@ -225,27 +276,32 @@ def plan(
     if opt_plan.focus_mode_hints:
         for h in opt_plan.focus_mode_hints:
             console.print(f"[cyan]Focus hint:[/cyan] {h}")
-    if out:
-        console.print(f"[dim]Plan saved to {out}[/dim]")
+    if opt_plan.kept_hidden_apps:
+        console.print("[bold]Kept in App Library:[/bold] " + ", ".join(opt_plan.kept_hidden_apps))
 
 
-@app.command()
+@command
 def apply(
     plan_file: Optional[Path] = typer.Option(None, "--plan", "-p", help="Path to saved plan JSON (generates fresh if omitted)"),
-    days: int = typer.Option(30, "--days", "-d", help="Lookback window when generating plan on the fly"),
+    days: int = typer.Option(30, "--days", "-d", min=1, help="Lookback window when generating plan on the fly"),
     mode: ExecutionMode = typer.Option(ExecutionMode.AUTO, "--mode", "-m", help="Transport mode: auto|hybrid|mirror|lockdown"),
     exclude_dock: list[str] = typer.Option([], "--exclude-dock", help="Bundle IDs to keep out of the Dock"),
+    keep_hidden: list[str] = typer.Option([], "--keep-hidden", help="Extra bundle IDs to keep in App Library"),
+    smart_stacks: int = typer.Option(2, "--smart-stacks", min=0, max=2, help="Maximum 2x2 Smart Stacks"),
     confirm: bool = typer.Option(False, "--confirm", help="Execute live on device (default is safe dry-run)"),
 ) -> None:
     """Apply an OptimizationPlan using auto-negotiated Hybrid / Mirroring / Lockdown execution."""
     if plan_file:
+        if exclude_dock or keep_hidden or days != 30 or smart_stacks != 2:
+            raise ValueError("Use planning options with `iphone-opt plan`, not with a saved --plan.")
         opt_plan = OptimizationPlan.model_validate_json(plan_file.read_text())
     else:
-        _, opt_plan = build_optimization_plan(days=days, exclude_from_dock=exclude_dock)
+        _, opt_plan = build_optimization_plan(days, exclude_dock, keep_hidden, smart_stacks)
 
     transport_plan, record = asyncio.run(run_apply(opt_plan, mode=mode, dry_run=not confirm))
     console.print(f"[bold]Transport:[/bold] {transport_plan.selected_mode.value} — {transport_plan.rationale}")
-    console.print(f"[bold]Run ID:[/bold] {record.run_id}  |  [bold]Status:[/bold] {record.status.value}")
+    if confirm:
+        console.print(f"[bold]Run ID:[/bold] {record.run_id}  |  [bold]Status:[/bold] {record.status.value}")
 
     table = Table(title="Execution Steps")
     table.add_column("Step")
@@ -255,8 +311,11 @@ def apply(
     for st in record.steps:
         table.add_row(st.id, st.kind, st.status.value, st.description)
     console.print(table)
+    _check_run(record)
 
-    if not confirm:
+    if transport_plan.preview_only:
+        console.print("[yellow]Nothing changed. Run `iphone-opt setup` to connect a device, then preview again.[/yellow]")
+    elif not confirm:
         console.print("[yellow]Dry-run only — nothing changed on your iPhone. Re-run with --confirm to execute.[/yellow]")
     elif record.status.value == "paused_for_human":
         console.print(
@@ -267,21 +326,31 @@ def apply(
             )
         )
     if record.manual_followups:
-        console.print("[bold]Optional manual follow-ups:[/bold]")
+        console.print("[bold]Manual follow-ups:[/bold]")
         for item in record.manual_followups:
             console.print(f"  • {item}")
 
 
-@app.command()
+def _check_run(record: RunRecord) -> None:
+    if record.status == RunStatus.FAILED:
+        error = next((step.error for step in record.steps if step.error), "Execution failed")
+        raise RuntimeError(f"Run {record.run_id} failed: {error}")
+
+
+@command
 def resume(run_id: str = typer.Argument(..., help="Run ID from a paused execution")) -> None:
     """Resume a paused run from the exact next incomplete checkpointed step."""
     record = asyncio.run(run_resume(run_id))
     console.print(f"[bold]Run {record.run_id}:[/bold] {record.status.value}")
+    _check_run(record)
     if record.status.value == "paused_for_human":
         console.print(f"[yellow]{record.pause_guidance}[/yellow]")
+    elif record.manual_followups:
+        for item in record.manual_followups:
+            typer.echo(item)
 
 
-@app.command()
+@command
 def backups() -> None:
     """List saved pre-apply backups."""
     items = HybridExecutor(state_dir=DEFAULT_STATE_DIR).list_backups()
@@ -298,22 +367,26 @@ def backups() -> None:
     console.print(table)
 
 
-@app.command()
-def restore(backup_id: str = typer.Argument(..., help="Backup ID from `iphone-opt backups`")) -> None:
-    """Restore a saved Home Screen backup."""
-    res = asyncio.run(run_restore(backup_id))
-    console.print_json(json.dumps(res, indent=2))
+@command
+def restore(
+    backup_id: str = typer.Argument(..., help="Backup ID from `iphone-opt backups`"),
+    confirm: bool = typer.Option(False, "--confirm", help="Replace the current Home Screen with the backup"),
+    udid: Optional[str] = typer.Option(None, "--udid", help="Original device ID for legacy JSON backups only"),
+) -> None:
+    """Preview a saved backup. Use --confirm to restore it on the original iPhone."""
+    res = asyncio.run(run_restore(backup_id, confirm=confirm, udid=udid))
+    typer.echo(json.dumps(res, indent=2))
 
 
-@app.command()
+@command
 def audit(
-    recent_days: int = typer.Option(7, "--recent-days", "-r", help="Compare last N days vs earlier baseline"),
+    recent_days: int = typer.Option(7, "--recent-days", "-r", min=1, help="Compare last N days vs earlier baseline"),
     as_json: bool = typer.Option(False, "--json", help="Emit JSON output"),
 ) -> None:
     """Measure real-world before/after launch friction drift in Biome."""
     report = run_drift_audit(recent_days=recent_days)
     if as_json:
-        console.print_json(report.model_dump_json())
+        typer.echo(report.model_dump_json())
         return
     console.print(
         Panel.fit(

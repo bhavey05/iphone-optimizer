@@ -1,14 +1,20 @@
 [build-system]
-requires = ["hatchling>=1.25,<2"]
+requires = ["hatchling>=1.27,<2"]
 build-backend = "hatchling.build"
 
 [project]
 name = "iphone-optimizer"
-version = "0.1.0"
+version = "0.2.0"
 description = "Data-driven iPhone Home Screen optimizer with Biome launch-friction telemetry and hybrid Wi-Fi/USB Lockdown + iPhone Mirroring execution (CLI + MCP)."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: MacOS :: MacOS X",
+    "Programming Language :: Python :: 3 :: Only",
+]
 dependencies = [
     "pydantic>=2.9,<3",
     "mcp>=1.9,<2",
@@ -23,19 +29,25 @@ Issues = "https://github.com/bhavey05/iphone-optimizer/issues"
 
 [project.optional-dependencies]
 lockdown = [
-    "pymobiledevice3>=4.14,<12",
+    "pymobiledevice3>=11.66.1,<12",
 ]
 dev = [
     "pytest>=8.3,<9",
-    "pytest-asyncio>=0.24,<1",
+    "pytest-asyncio>=1.2,<2",
 ]
 
 [project.scripts]
 iphone-opt = "iphone_optimizer.cli:app"
 iphone-opt-mcp = "iphone_optimizer.mcp_server:main"
 
+[dependency-groups]
+desktop = ["pyinstaller>=6.17,<7", "pillow>=11,<14"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/iphone_optimizer"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/src/iphone_optimizer", "/tests", "/scripts", "/macos", "/uv.lock", "/RELEASING.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

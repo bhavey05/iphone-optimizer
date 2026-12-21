@@ -6,8 +6,8 @@ from enum import Enum
 
 from pydantic import BaseModel, Field
 
-from .lockdown import LockdownDeviceInfo, LockdownTransport
-from .mirror import MirrorHealth, MirrorTransport
+from .lockdown import LockdownDeviceInfo
+from .mirror import MirrorHealth
 
 
 class ExecutionMode(str, Enum):
@@ -22,6 +22,7 @@ class TransportCapabilities(BaseModel):
     mirror: MirrorHealth
     biome_available: bool = False
     biome_device_id: str | None = None
+    biome_error: str | None = None
 
     @property
     def has_wifi_lockdown(self) -> bool:
@@ -38,6 +39,7 @@ class TransportCapabilities(BaseModel):
 
 class TransportPlan(BaseModel):
     selected_mode: ExecutionMode
+    preview_only: bool = False
     lockdown_device: LockdownDeviceInfo | None = None
     uses_lockdown: bool = False
     uses_mirror: bool = False
@@ -52,6 +54,8 @@ def negotiate_transport(
     needs_hidden_pages: bool = True,
 ) -> TransportPlan:
     """Pick the fastest reliable transport without ever requiring a USB cable."""
+    if requested != ExecutionMode.MIRROR and len({dev.udid for dev in caps.lockdown_devices}) > 1:
+        raise RuntimeError("Multiple paired devices detected. Disconnect all but the target iPhone or use --mode mirror.")
     best_ld = caps.lockdown_devices[0] if caps.lockdown_devices else None
 
     if requested == ExecutionMode.HYBRID:
@@ -64,7 +68,7 @@ def negotiate_transport(
             lockdown_device=best_ld,
             uses_lockdown=True,
             uses_mirror=True,
-            rationale=f"Lockdown ({best_ld.connection_type}) for atomic bulk layout + Mirroring for Smart Stacks & hidden pages.",
+            rationale=f"Lockdown ({best_ld.connection_type}) for bulk layout + Mirroring for widgets and hidden pages.",
         )
 
     if requested == ExecutionMode.MIRROR:
@@ -77,9 +81,11 @@ def negotiate_transport(
             rationale="100% wireless iPhone Mirroring (zero USB/pairing required).",
         )
 
-    if requested == ExecutionMode.LOCKDOWN:
+    if requested == ExecutionMode.LOCKDOWN or (
+        requested == ExecutionMode.AUTO and best_ld and not (needs_widgets or needs_hidden_pages)
+    ):
         if not best_ld:
-            raise RuntimeError("Lockdown mode requested, but no Wi-Fi or USB paired iPhone was detected.")
+            raise RuntimeError("Install the lockdown extra and connect one trusted iPhone over Wi-Fi or USB.")
         followups: list[str] = []
         if needs_widgets:
             followups.append("Add/stack Smart Stack widgets into the reserved top 2 rows on Page 1.")
@@ -90,7 +96,7 @@ def negotiate_transport(
             lockdown_device=best_ld,
             uses_lockdown=True,
             uses_mirror=False,
-            rationale=f"Atomic {best_ld.connection_type} setIconState only (new widgets/hidden pages emitted as checklist).",
+            rationale=f"{best_ld.connection_type} setIconState only; no Mirroring session needed.",
             manual_followups=followups,
         )
 
@@ -103,8 +109,8 @@ def negotiate_transport(
             uses_lockdown=True,
             uses_mirror=True,
             rationale=(
-                f"Auto-selected HYBRID: {best_ld.connection_type} setIconState (<2s apps/Dock/folders/gaps) "
-                "+ iPhone Mirroring (Smart Stacks & hidden pages)."
+                f"Auto-selected HYBRID: {best_ld.connection_type} setIconState (apps/Dock/folders/gaps) "
+                "+ iPhone Mirroring (widgets and hidden pages)."
             ),
         )
     # 2. If only Mirroring -> MIRROR (zero-USB consumer default!)

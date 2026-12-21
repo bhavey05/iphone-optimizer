@@ -1,18 +1,30 @@
 from __future__ import annotations
 
+import json
 import struct
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
+from functools import partial
 from pathlib import Path
+from unittest.mock import AsyncMock
 
+import pytest
+from typer.testing import CliRunner
+
+from iphone_optimizer import cli, service
 from iphone_optimizer.telemetry.biome import (
     CF_EPOCH,
     AppInFocusEvent,
     LaunchSurface,
+    analyze_biome,
     classify_launch_reason,
     compare_windows,
+    discover_iphone_device_dir,
+    load_device_events,
     parse_segb_v2_file,
     summarize_events,
 )
+from iphone_optimizer.transports.mirror import MirrorHealth
+from iphone_optimizer.transports.negotiator import TransportCapabilities
 
 
 def _encode_varint(n: int) -> bytes:
@@ -128,3 +140,56 @@ def test_classify_launch_reasons() -> None:
     assert classify_launch_reason("com.apple.SpringBoard.transitionReason.appLibrarySearch") == LaunchSurface.APP_LIBRARY_SEARCH
     assert classify_launch_reason("com.apple.SpringBoard.transitionReason.appLibraryCategory") == LaunchSurface.APP_LIBRARY_CATEGORY
     assert classify_launch_reason("com.apple.SpringBoard.transitionReason.widget") == LaunchSurface.WIDGET
+
+
+def test_window_uses_actual_timestamps_across_out_of_order_segments(tmp_path: Path) -> None:
+    device = tmp_path / "phone"
+    device.mkdir()
+    latest = 815_000_000.0
+    for name, offsets in {"a": [0, 86400], "b": [200000], "c": [86401, 20]}.items():
+        records = []
+        for offset in offsets:
+            payload = _pb_varint(3, 1) + _pb_double(4, latest - offset) + _pb_str(6, "com.apple.MobileSMS")
+            records.append((1, latest - 300000, payload))
+        (device / name).write_bytes(_build_segb_v2(records))
+    (device / "zz").write_bytes(b"unrelated metadata")
+    full = load_device_events(device)
+    cutoff = full[-1].timestamp - timedelta(days=1)
+    assert load_device_events(device, days=1) == [event for event in full if event.timestamp >= cutoff]
+    assert analyze_biome(days=1, remote_root=tmp_path).total_opens == 3
+
+
+def test_no_readable_history_is_not_ready(tmp_path: Path) -> None:
+    device = tmp_path / "phone"
+    device.mkdir()
+    (device / "bad").write_bytes(b"not a segment")
+    assert discover_iphone_device_dir(tmp_path) is None
+    (device / "empty").write_bytes(_build_segb_v2([(3, 815_000_000.0, b"tombstone")]))
+    with pytest.raises(RuntimeError, match="No app launches"):
+        analyze_biome(remote_root=tmp_path)
+
+
+def test_synced_history_to_saved_plan_and_offline_preview(tmp_path, monkeypatch) -> None:
+    device = tmp_path / "phone"
+    device.mkdir()
+    records = []
+    for i in range(30):
+        time = 815_000_000.0 + i * 10
+        payload = _pb_varint(3, 1) + _pb_str(6, f"com.example.app{i % 6}")
+        records.append((1, time, payload))
+    (device / "segment").write_bytes(_build_segb_v2(records))
+    build = partial(service.build_optimization_plan, remote_root=tmp_path)
+    monkeypatch.setattr(cli, "build_optimization_plan", build)
+    caps = TransportCapabilities(mirror=MirrorHealth(installed=False))
+    monkeypatch.setattr(service, "probe_capabilities", AsyncMock(return_value=caps))
+    runner = CliRunner()
+    saved = str(tmp_path / "my plan.json")
+    result = runner.invoke(cli.app, ["plan", "-o", saved, "--json", "--exclude-dock", "com.example.app0"])
+    layout = json.loads(result.stdout)["target_layout"]
+    assert not layout["smart_stacks_to_create"]
+    assert all(item["bundle_id"] != "com.example.app0" for item in layout["dock"])
+    monkeypatch.setattr(cli, "build_optimization_plan", lambda *args: pytest.fail("replanned"))
+    result = runner.invoke(cli.app, ["apply", "--plan", saved])
+    assert result.exit_code == 0 and "Offline preview" in result.output
+    result = runner.invoke(cli.app, ["apply", "--plan", saved, "--confirm"])
+    assert result.exit_code == 1 and "No execution transport" in result.output

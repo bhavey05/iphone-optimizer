@@ -7,8 +7,11 @@ from typing import Any
 from pydantic import BaseModel
 
 from ..model.layout import (
+    NEVER_ON_HOME_SCREEN,
     LayoutState,
     from_icon_state,
+    layout_matches,
+    library_from_installed,
     placed_bundle_ids,
     to_root_archive,
     validate_layout,
@@ -57,10 +60,15 @@ class LockdownTransport:
     async def _connect(self):
         from pymobiledevice3.lockdown import create_using_usbmux
 
-        return await create_using_usbmux(
+        client = await create_using_usbmux(
             serial=self.udid,
             connection_type=self.connection_type,
+            autopair=False,
         )
+        if not str(client.all_values.get("ProductType", "")).startswith("iPhone"):
+            await client.close()
+            raise RuntimeError("Expected a trusted iPhone. Check pairing and disconnect other devices.")
+        return client
 
     async def device_info(self) -> LockdownDeviceInfo:
         async with await self._connect() as ld:
@@ -87,7 +95,11 @@ class LockdownTransport:
                     calculate_sizes=False,
                     show_placeholders=True,
                 )
+        if not raw_state or not installed:
+            raise RuntimeError("Cannot back up the iPhone: empty icon state or installed-app inventory.")
         state = from_icon_state(raw_state, installed_apps=installed)
+        if not state.pages and not state.dock:
+            raise RuntimeError("Cannot back up an unrecognized Home Screen layout.")
         return state, raw_state, installed
 
     async def apply_layout(
@@ -98,26 +110,33 @@ class LockdownTransport:
         """Atomically write root-archive layout via setIconState and verify readback."""
         from pymobiledevice3.services.springboard import SpringBoardServicesService
 
-        expected_bundles = set(installed_apps.keys()) if installed_apps else None
-        errors = validate_layout(target, expected_bundles=expected_bundles)
+        if not installed_apps:
+            raise RuntimeError("Missing installed-app inventory. Start a new apply to capture a fresh backup.")
+        errors = validate_layout(target)
         if errors:
             raise ValueError("Layout validation failed: " + "; ".join(errors))
-
-        archive = to_root_archive(target, installed_apps=installed_apps)
+        # Screen Time omits unused apps and can still contain apps since uninstalled.
+        # Derive the ignored list from this device, not just the analytics window.
+        expected_placed = placed_bundle_ids(target)
+        missing = expected_placed - installed_apps.keys()
+        if not expected_placed or missing:
+            raise ValueError("No valid placements or missing installed apps: " + ", ".join(sorted(missing)))
+        if any(bid in NEVER_ON_HOME_SCREEN or "hidden" in (installed_apps[bid].get("SBAppTags") or []) for bid in expected_placed):
+            raise ValueError("The plan includes a hidden system app. Exclude it with --keep-hidden and review the new plan.")
+        target = target.model_copy(update={"app_library": library_from_installed(target, installed_apps)})
+        archive = to_root_archive(target)
         async with await self._connect() as ld:
             async with SpringBoardServicesService(lockdown=ld) as sb:
                 await sb.set_icon_state(archive)
                 readback = await sb.get_icon_state(format_version=self.format_version)
 
-        readback_state = from_icon_state(readback, installed_apps=installed_apps)
-        expected_placed = placed_bundle_ids(target)
+        readback_state = from_icon_state(readback)
         actual_placed = placed_bundle_ids(readback_state)
         missing_after = sorted(expected_placed - actual_placed)
         extra_after = sorted(actual_placed - expected_placed)
 
         return {
-            "archive_written": archive,
-            "verified": len(missing_after) == 0,
+            "verified": layout_matches(target, readback_state),
             "dock_count": len(readback_state.dock),
             "page_count": len(readback_state.pages),
             "missing_after_write": missing_after,
@@ -128,8 +147,14 @@ class LockdownTransport:
         """Restore a previously saved root archive or raw icon state."""
         from pymobiledevice3.services.springboard import SpringBoardServicesService
 
+        expected = from_icon_state(archive)
+        if not expected.dock and not any(expected.pages):
+            raise ValueError("Backup has no recognizable Home Screen items.")
         async with await self._connect() as ld:
             async with SpringBoardServicesService(lockdown=ld) as sb:
                 await sb.set_icon_state(archive)
                 readback = await sb.get_icon_state(format_version=self.format_version)
-        return {"restored": True, "pages_after": len(readback) - 1 if isinstance(readback, list) else 0}
+        actual = from_icon_state(readback)
+        if not layout_matches(expected, actual):
+            raise RuntimeError("Restore readback did not match the backup. Inspect the Home Screen before retrying.")
+        return {"restored": True, "pages_after": len(actual.pages)}

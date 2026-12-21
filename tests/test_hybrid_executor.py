@@ -1,14 +1,19 @@
 from __future__ import annotations
 
+import json
+import plistlib
+from datetime import datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
+from iphone_optimizer import service
 from iphone_optimizer.executor.runner import HybridExecutor, RunStatus, StepStatus
-from iphone_optimizer.model.layout import AppItem, LayoutState, SmartStackSpec
+from iphone_optimizer.model.layout import AppItem, LayoutState, SmartStackSpec, WidgetItem
 from iphone_optimizer.optimizer.engine import OptimizationPlan
-from iphone_optimizer.transports.lockdown import LockdownDeviceInfo
+from iphone_optimizer.transports.lockdown import LockdownDeviceInfo, LockdownTransport
 from iphone_optimizer.transports.mirror import HumanActionRequired, MirrorHealth, MirrorTransport, PauseReason
 from iphone_optimizer.transports.negotiator import ExecutionMode, TransportCapabilities, negotiate_transport
 
@@ -40,6 +45,11 @@ def test_transport_negotiator_prefers_hybrid_and_defaults_cable_free() -> None:
     tp1 = negotiate_transport(TransportCapabilities(lockdown_devices=[wifi_dev], mirror=mirror_ok))
     assert tp1.selected_mode == ExecutionMode.HYBRID
     assert tp1.uses_lockdown and tp1.uses_mirror
+    bulk = negotiate_transport(
+        TransportCapabilities(lockdown_devices=[wifi_dev], mirror=mirror_ok),
+        needs_widgets=False, needs_hidden_pages=False,
+    )
+    assert bulk.selected_mode == ExecutionMode.LOCKDOWN and not bulk.uses_mirror
 
     # 2. Mirror only (no USB/Wi-Fi pairing) -> MIRROR (zero-USB consumer default)
     tp2 = negotiate_transport(TransportCapabilities(lockdown_devices=[], mirror=mirror_ok))
@@ -75,7 +85,7 @@ class _FakeMirror:
         return [("Google Calendar", 91, 244), ("Gmail", 55, 322)]
 
     def add_widget(self, query: str) -> bool:
-        if self.fail_once:
+        if self.fail_once and self.added_widgets:
             self.fail_once = False
             raise HumanActionRequired(
                 PauseReason.TOUCH_ID_REQUIRED,
@@ -105,6 +115,11 @@ async def test_hybrid_executor_checkpoints_and_resumes_after_touch_id(tmp_path: 
     dry = await ex.execute_plan(plan, tp, dry_run=True)
     assert dry.status == RunStatus.DRY_RUN
     assert ld.apply_calls == 0
+    assert not list(tmp_path.iterdir())
+    # Even a persisted dry run created by an older version cannot bypass confirmation.
+    ex.save_run(dry)
+    with pytest.raises(ValueError, match="Only paused"):
+        await ex.resume_run(dry.run_id)
 
     # 2. Live run completes backup + lockdown_apply, then pauses cleanly on Touch ID during Smart Stack
     rec = await ex.execute_plan(plan, tp, dry_run=False)
@@ -114,6 +129,7 @@ async def test_hybrid_executor_checkpoints_and_resumes_after_touch_id(tmp_path: 
     assert rec.steps[0].status == StepStatus.COMPLETED  # backup
     assert rec.steps[1].status == StepStatus.COMPLETED  # lockdown_apply
     assert rec.steps[2].status == StepStatus.PAUSED     # mirror_create_stack
+    assert mirror.added_widgets == ["Google Calendar"]
 
     # 3. Resume runs ONLY remaining steps (lockdown_apply is NOT re-run!)
     resumed = await ex.resume_run(rec.run_id)
@@ -122,6 +138,99 @@ async def test_hybrid_executor_checkpoints_and_resumes_after_touch_id(tmp_path: 
     assert mirror.added_widgets == ["Google Calendar", "Reminders"]
     assert mirror.hidden_pages == [1]
     assert len(ex.list_backups()) == 1
+
+
+def test_ambiguous_device_selection_is_rejected() -> None:
+    caps = TransportCapabilities(
+        lockdown_devices=[LockdownDeviceInfo(udid=serial, connection_type="USB") for serial in ("A", "B")],
+        mirror=MirrorHealth(installed=False),
+    )
+    with pytest.raises(RuntimeError, match="Multiple paired devices"):
+        negotiate_transport(caps)
+
+
+@pytest.mark.asyncio
+async def test_failed_readback_stops_before_mirroring(tmp_path: Path) -> None:
+    ld = _FakeLockdown()
+    ld.apply_layout = AsyncMock(return_value={"verified": False})
+    mirror = _FakeMirror()
+    caps = TransportCapabilities(
+        lockdown_devices=[LockdownDeviceInfo(udid="A", connection_type="USB")],
+        mirror=MirrorHealth(installed=True, doctor_ok=True),
+    )
+    ex = HybridExecutor(state_dir=tmp_path, lockdown=ld, mirror=mirror)
+    result = await ex.execute_plan(_sample_plan(), negotiate_transport(caps), dry_run=False)
+    assert result.status == RunStatus.FAILED
+    assert "readback mismatch" in result.steps[1].error
+    assert not mirror.added_widgets
+    with pytest.raises(ValueError, match="Only paused"):
+        await ex.resume_run(result.run_id)
+
+
+@pytest.mark.asyncio
+async def test_typed_backup_and_restore_are_bound_to_original_device(tmp_path, monkeypatch) -> None:
+    raw = {"iconType": "custom", "displayName": "Calendar", "data": b"\xff\x00", "date": datetime(2026, 1, 1)}
+    widget = WidgetItem(display_name="Calendar", raw=raw)
+    state = LayoutState(pages=[[widget]])
+    ld = _FakeLockdown()
+    ld.read_layout = AsyncMock(return_value=(state, [[], [raw]], {"com.google.Gmail": {}}))
+    ld.apply_layout = AsyncMock(return_value={"verified": True})
+    caps = TransportCapabilities(
+        lockdown_devices=[LockdownDeviceInfo(udid="original", connection_type="Network")],
+        mirror=MirrorHealth(installed=False),
+    )
+    ex = HybridExecutor(state_dir=tmp_path, lockdown=ld)
+    record = await ex.execute_plan(_sample_plan(), negotiate_transport(caps), dry_run=False)
+    assert record.status == RunStatus.COMPLETED
+    assert ld.read_layout.await_count == 1
+    assert ld.apply_layout.await_args.args[0].pages[-1] == [widget]
+    assert plistlib.loads((Path(record.backup_dir) / "raw_icon_state.plist").read_bytes()) == [[], [raw]]
+    probe = AsyncMock(return_value=caps)
+    restore = AsyncMock(return_value={"restored": True})
+    monkeypatch.setattr(service, "probe_capabilities", probe)
+    monkeypatch.setattr(LockdownTransport, "restore_archive", restore)
+    preview = await service.run_restore(record.run_id, tmp_path)
+    assert preview["dry_run"] and not preview["restored"]
+    probe.assert_not_awaited()
+    caps.lockdown_devices = [LockdownDeviceInfo(udid="wrong", connection_type="USB")]
+    with pytest.raises(RuntimeError, match="original iPhone"):
+        await service.run_restore(record.run_id, tmp_path, confirm=True)
+    restore.assert_not_awaited()
+    caps.lockdown_devices.append(LockdownDeviceInfo(udid="original", connection_type="USB"))
+    assert (await service.run_restore(record.run_id, tmp_path, confirm=True))["restored"]
+    restore.assert_awaited_once_with([[], [raw]])
+    with pytest.raises(ValueError, match="not a path"):
+        await service.run_restore("../other", tmp_path, confirm=True)
+
+
+@pytest.mark.asyncio
+async def test_legacy_restore_requires_explicit_original_device(tmp_path, monkeypatch) -> None:
+    path = tmp_path / "backups" / "legacy"
+    path.mkdir(parents=True)
+    (path / "manifest.json").write_text(json.dumps({"mode": "lockdown", "lockdown_backup": True}))
+    (path / "raw_icon_state.json").write_text(json.dumps([["com.apple.MobileSMS"], []]))
+    monkeypatch.setattr(service, "probe_capabilities", AsyncMock(side_effect=AssertionError))
+    with pytest.raises(ValueError, match="--udid"):
+        await service.run_restore("legacy", tmp_path, confirm=True)
+
+
+@pytest.mark.asyncio
+async def test_lockdown_writes_unobserved_apps_to_library_and_detects_wrong_dock(monkeypatch) -> None:
+    springboard = pytest.importorskip("pymobiledevice3.services.springboard")
+    ld = LockdownTransport("original", "USB")
+    monkeypatch.setattr(ld, "_connect", AsyncMock(return_value=AsyncMock()))
+    sb = AsyncMock()
+    sb.__aenter__.return_value = sb
+    monkeypatch.setattr(springboard, "SpringBoardServicesService", lambda lockdown: sb)
+    target = _sample_plan().target_layout
+    sb.get_icon_state.return_value = [["com.google.Gmail"], ["com.apple.MobileSMS"]]
+    apps = {"com.apple.MobileSMS": {}, "com.google.Gmail": {}, "unused": {}, "hidden": {"SBAppTags": ["hidden"]}}
+    result = await ld.apply_layout(target, installed_apps=apps)
+    assert sb.set_icon_state.await_args.args[0]["ignored"] == ["unused"]
+    assert not result["verified"]
+    with pytest.raises(ValueError, match="missing installed apps"):
+        await ld.apply_layout(target, installed_apps={"other": {}})
+    sb.set_icon_state.assert_awaited_once()
 
 
 def test_mirror_pause_error_classifier() -> None:
@@ -137,3 +246,13 @@ def test_mirror_pause_error_classifier() -> None:
     with pytest.raises(HumanActionRequired) as e3:
         mt._check_for_pause_error("Connection Interrupted — Ensure iPhone is near your Mac.")
     assert e3.value.reason == PauseReason.CONNECTION_INTERRUPTED
+
+
+def test_mirror_does_not_type_into_an_unrecognized_screen(monkeypatch) -> None:
+    mirror = MirrorTransport(activate_window=False)
+    monkeypatch.setattr(mirror, "press_home", lambda: None)
+    monkeypatch.setattr(mirror, "swipe", lambda *a, **kw: None)
+    monkeypatch.setattr(mirror, "describe_screen", lambda: [("Page 2", 150, 127)])
+    monkeypatch.setattr(mirror, "call_tool", lambda *a: pytest.fail("unexpected gesture"))
+    with pytest.raises(RuntimeError, match="App Library"):
+        mirror.pull_app_from_app_library("Calendar", (50, 150))

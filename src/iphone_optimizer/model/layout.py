@@ -188,6 +188,39 @@ def placed_bundle_ids(state: LayoutState) -> set[str]:
     return placed
 
 
+def preserve_widgets(target: LayoutState, before: LayoutState) -> LayoutState:
+    """Keep configured widgets on trailing pages instead of dropping them during a bulk write."""
+    existing = [item for page in target.pages for item in page if isinstance(item, WidgetItem)]
+    preserved: list[list[GridItem]] = []
+    for page in before.pages:
+        widgets: list[GridItem] = []
+        for item in page:
+            if not isinstance(item, WidgetItem):
+                continue
+            if item in existing:
+                existing.remove(item)
+            else:
+                widgets.append(item)
+        if widgets:
+            preserved.append(widgets)
+    return target.model_copy(update={"pages": target.pages + preserved})
+
+
+def layout_matches(expected: LayoutState, actual: LayoutState) -> bool:
+    """Compare positions and folder membership, ignoring device-supplied display metadata."""
+    def position(item: GridItem):
+        if isinstance(item, AppItem):
+            return item.bundle_id
+        if isinstance(item, FolderItem):
+            return (item.display_name, [[app.bundle_id for app in page] for page in item.pages])
+        return ("widget", item.bundle_id, item.size)
+
+    def signature(state: LayoutState):
+        return [[position(item) for item in row] for row in [state.dock, *state.pages]]
+
+    return signature(expected) == signature(actual)
+
+
 def library_from_installed(state: LayoutState, installed_apps: dict[str, dict[str, Any]]) -> list[AppItem]:
     """Compute the App Library ('ignored') list: installed minus placed minus system/hidden."""
     placed = placed_bundle_ids(state)

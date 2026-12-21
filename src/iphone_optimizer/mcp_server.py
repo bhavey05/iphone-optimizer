@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import Field
 
 from .executor.runner import DEFAULT_STATE_DIR, HybridExecutor
 from .service import (
@@ -41,20 +42,18 @@ async def doctor() -> dict[str, Any]:
 
 
 @mcp.tool()
-def analyze_usage(days: int = 30, top: int = 20) -> dict[str, Any]:
+def analyze_usage(days: Annotated[int, Field(ge=1)] = 30, top: Annotated[int, Field(ge=1)] = 20) -> dict[str, Any]:
     """Analyze synced iPhone Biome App.InFocus telemetry (launch surfaces, friction, glance widget candidates, co-usage)."""
     summary = analyze_biome(days=days)
-    data = summary.model_dump(mode="json")
-    data["apps"] = data["apps"][:top]
-    return data
+    return summary.model_copy(update={"apps": summary.apps[:top]}).model_dump(mode="json")
 
 
 @mcp.tool()
 def generate_plan(
-    days: int = 30,
+    days: Annotated[int, Field(ge=1)] = 30,
     exclude_from_dock: list[str] | None = None,
     keep_in_library: list[str] | None = None,
-    smart_stacks: int = 2,
+    smart_stacks: Annotated[int, Field(ge=0, le=2)] = 2,
 ) -> dict[str, Any]:
     """Generate a data-driven Home Screen OptimizationPlan with ASCII preview and estimated savings."""
     _, plan = build_optimization_plan(
@@ -68,12 +67,12 @@ def generate_plan(
 
 @mcp.tool()
 async def apply_plan(
-    days: int = 30,
-    mode: str = "auto",
+    days: Annotated[int, Field(ge=1)] = 30,
+    mode: ExecutionMode = ExecutionMode.AUTO,
     confirm: bool = False,
     exclude_from_dock: list[str] | None = None,
     keep_in_library: list[str] | None = None,
-    smart_stacks: int = 2,
+    smart_stacks: Annotated[int, Field(ge=0, le=2)] = 2,
 ) -> dict[str, Any]:
     """Execute (or dry-run when confirm=False) an OptimizationPlan via Hybrid / Mirror / Lockdown transport."""
     _, plan = build_optimization_plan(
@@ -82,8 +81,7 @@ async def apply_plan(
         keep_in_library=keep_in_library,
         smart_stacks=smart_stacks,
     )
-    exec_mode = ExecutionMode(mode)
-    transport_plan, record = await run_apply(plan, mode=exec_mode, dry_run=not confirm)
+    transport_plan, record = await run_apply(plan, mode=mode, dry_run=not confirm)
     return {
         "dry_run": not confirm,
         "transport": transport_plan.model_dump(mode="json"),
@@ -105,9 +103,9 @@ def list_backups() -> list[dict[str, Any]]:
 
 
 @mcp.tool()
-async def restore_backup(backup_id: str) -> dict[str, Any]:
-    """Restore a saved Home Screen backup (or return Mirroring Edit Pages revert steps)."""
-    return await run_restore(backup_id)
+async def restore_backup(backup_id: str, confirm: bool = False, udid: str | None = None) -> dict[str, Any]:
+    """Preview a backup. Only confirm after user approval. Legacy JSON backups need the original udid."""
+    return await run_restore(backup_id, confirm=confirm, udid=udid)
 
 
 @mcp.tool()

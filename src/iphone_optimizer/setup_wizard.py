@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import platform
+import shlex
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 from .transports.negotiator import TransportCapabilities
 
@@ -48,63 +51,56 @@ class SetupStep:
 
 def build_setup_checklist(caps: TransportCapabilities) -> list[SetupStep]:
     steps: list[SetupStep] = []
-    is_mac = platform.system() == "Darwin"
+    version = platform.mac_ver()[0]
+    is_mac = platform.system() == "Darwin" and int(version.split(".")[0] or 0) >= 15
     steps.append(
         SetupStep(
             id="macos",
             title="macOS host",
             status="ok" if is_mac else "action_needed",
-            detail=f"{platform.system()} {platform.mac_ver()[0]}" if is_mac else platform.system(),
-            how_to_fix="" if is_mac else "iphone-optimizer requires macOS (for synced Biome telemetry & iPhone Mirroring).",
+            detail=f"{platform.system()} {version}".strip(),
+            how_to_fix="" if is_mac else "Use macOS 15 or newer for iPhone Mirroring and synced Screen Time.",
         )
     )
     steps.append(
         SetupStep(
             id="biome",
-            title="Screen Time Biome stream + Full Disk Access",
+            title="Screen Time",
             status="ok" if caps.biome_available else "action_needed",
-            detail=f"Synced iPhone stream found ({caps.biome_device_id})" if caps.biome_available else "No synced iPhone App.InFocus stream readable",
+            detail="Synced app history found" if caps.biome_available else caps.biome_error or "No synced app history found",
             how_to_fix=(
                 ""
                 if caps.biome_available
-                else "1) Enable Settings -> Screen Time -> Share Across Devices on iPhone & Mac. "
-                "2) Run `iphone-opt setup --open-settings` and grant Full Disk Access to your terminal, then restart your terminal."
+                else "Enable Screen Time > Share Across Devices on iPhone and Mac. "
+                "Run `iphone-opt setup --open-settings`, grant your terminal Full Disk Access, then restart it."
             ),
         )
     )
     steps.append(
         SetupStep(
             id="mirroir",
-            title="iPhone Mirroring driver (mirroir-mcp, zero USB required)",
-            status="ok" if caps.has_mirror else "action_needed",
+            title="Mirroring",
+            status="ok" if caps.has_mirror else "optional",
             detail=caps.mirror.summary if caps.mirror.installed else "mirroir-mcp not installed",
             how_to_fix=(
                 ""
-                if caps.has_mirror
-                else (
-                    "Install mirroir-mcp (`brew install jfarcand/tap/mirroir-mcp` or `npm i -g mirroir-mcp`), "
-                    "open macOS iPhone Mirroring, grant Screen Recording + Accessibility (`iphone-opt setup --open-settings`), "
-                    "and verify with `mirroir doctor`."
-                )
+                if caps.has_mirror or caps.has_any_lockdown
+                else ("" if caps.mirror.installed else "Install `brew install jfarcand/tap/mirroir-mcp`. ")
+                + "Open iPhone Mirroring, grant Screen Recording and Accessibility, then run `iphone-opt doctor`."
             ),
         )
     )
     ld_detail = (
         ", ".join(f"{d.connection_type}:{d.udid[:8]}..." for d in caps.lockdown_devices)
         if caps.lockdown_devices
-        else "Not detected (optional fast-path; zero USB required)"
+        else "No paired device detected"
     )
     steps.append(
         SetupStep(
             id="lockdown",
-            title="Wi-Fi / USB Lockdown fast-path (optional)",
+            title="Wi-Fi / USB",
             status="ok" if caps.has_any_lockdown else "optional",
             detail=ld_detail,
-            how_to_fix=(
-                ""
-                if caps.has_any_lockdown
-                else "Optional: enable Finder -> 'Show this iPhone when on Wi-Fi' (or run `pymobiledevice3 lockdown wifi-connections on` once) to accelerate bulk app/folder moves to <2s over Wi-Fi."
-            ),
         )
     )
     return steps
@@ -112,20 +108,21 @@ def build_setup_checklist(caps: TransportCapabilities) -> list[SetupStep]:
 
 def open_privacy_panes(panes: list[str] | None = None) -> list[str]:
     """Open macOS System Settings privacy panes via `open`."""
-    keys = panes or list(SETTINGS_PANES.keys())
+    keys = list(SETTINGS_PANES) if panes is None else panes
     opened: list[str] = []
     for k in keys:
         if k not in SETTINGS_PANES:
             continue
         _, url = SETTINGS_PANES[k]
-        if shutil.which("open"):
-            subprocess.run(["open", url], check=False)
-        opened.append(k)
+        if platform.system() == "Darwin" and shutil.which("open"):
+            if subprocess.run(["open", url], check=False).returncode == 0:
+                opened.append(k)
     return opened
 
 
 def mcp_server_command(command_path: str | None = None) -> tuple[str, list[str]]:
-    resolved = command_path or shutil.which("iphone-opt-mcp")
+    sibling = Path(sys.executable).with_name("iphone-opt-mcp")
+    resolved = command_path or (str(sibling) if sibling.is_file() else shutil.which("iphone-opt-mcp"))
     if resolved:
         return resolved, []
     return "uvx", ["--from", "git+https://github.com/bhavey05/iphone-optimizer", "iphone-opt-mcp"]
@@ -138,7 +135,7 @@ def render_mcp_config(client: str, command_path: str | None = None) -> str:
         raise ValueError(f"Unsupported client '{client}'. Choose one of: {', '.join(SUPPORTED_CLIENTS)}")
 
     cmd, args = mcp_server_command(command_path)
-    joined = " ".join([cmd, *args])
+    joined = shlex.join([cmd, *args])
     entry = {"command": cmd, "args": args}
     servers_json = json.dumps({"mcpServers": {"iphone-optimizer": entry}}, indent=2)
 

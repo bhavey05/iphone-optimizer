@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import statistics
 import struct
 from collections import Counter, defaultdict
@@ -222,6 +221,8 @@ def friendly_name(bundle_id: str) -> str:
 
 
 def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    if pos < len(buf) and buf[pos] < 128:
+        return buf[pos], pos + 1
     val = 0
     shift = 0
     while pos < len(buf):
@@ -236,50 +237,44 @@ def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
     raise ValueError("Truncated varint")
 
 
-def _decode_app_infocus_protobuf(payload: bytes) -> dict[str, object]:
-    """Decode Biome App.InFocus protobuf fields without external protobuf runtime."""
+def _decode_app_infocus_protobuf(payload: bytes) -> tuple[float, bytes, bool, bytes]:
+    """Keep strings as bytes until the record is known to be inside the requested window."""
     pos = 0
     n = len(payload)
-    out: dict[str, object] = {}
+    timestamp = 0.0
+    bundle = reason = b""
+    starting = False
     while pos < n:
         tag, pos = _read_varint(payload, pos)
         field_num = tag >> 3
         wire_type = tag & 0x7
         if wire_type == 0:
             val, pos = _read_varint(payload, pos)
-            if field_num == 2:
-                out["type"] = val
-            elif field_num == 3:
-                out["starting"] = bool(val)
+            if field_num == 3:
+                starting = bool(val)
         elif wire_type == 1:
             if pos + 8 > n:
                 break
-            (dval,) = struct.unpack_from("<d", payload, pos)
-            pos += 8
             if field_num == 4:
-                out["abs_ts"] = dval
+                (timestamp,) = struct.unpack_from("<d", payload, pos)
+            pos += 8
         elif wire_type == 2:
             length, pos = _read_varint(payload, pos)
             if pos + length > n:
                 break
-            raw = payload[pos : pos + length]
+            if field_num == 1 or (field_num == 14 and not reason):
+                reason = payload[pos : pos + length]
+            elif field_num == 6:
+                bundle = payload[pos : pos + length]
             pos += length
-            if field_num in (1, 6, 14):
-                text = raw.decode("utf-8", errors="ignore")
-                if field_num == 1:
-                    out["launch_reason"] = text
-                elif field_num == 6:
-                    out["bundle_id"] = text
-                elif field_num == 14 and not out.get("launch_reason"):
-                    out["launch_reason"] = text
         elif wire_type == 5:
             pos += 4
         else:
             break
-    return out
+    return timestamp, bundle, starting, reason
 
 
-def parse_segb_v2_file(path: Path) -> list[AppInFocusEvent]:
+def parse_segb_v2_file(path: Path, *, since: datetime | None = None) -> list[AppInFocusEvent]:
     """Parse a single Biome SEGB v2 segment file into AppInFocusEvent records."""
     data = path.read_bytes()
     if len(data) < 32 or data[:4] != b"SEGB":
@@ -289,57 +284,62 @@ def parse_segb_v2_file(path: Path) -> list[AppInFocusEvent]:
         return []
 
     events: list[AppInFocusEvent] = []
+    min_ts = (since - CF_EPOCH).total_seconds() - 1e-6 if since else 0.0
     prev_end = 0
     data_len = len(data)
+    body_end = data_len - n_entries * 16
     for i in range(n_entries):
         trailer_off = data_len - 16 * (i + 1)
-        if trailer_off < 32:
-            break
         end_off, state, rec_ts = struct.unpack_from("<IId", data, trailer_off)
-        if end_off < prev_end or 32 + end_off > trailer_off:
+        if end_off < prev_end or 32 + end_off > body_end:
             break
-        if state == 1 and end_off - prev_end > 8:
-            # Skip 8-byte record header (CRC32 + dataVersion)
-            rec_payload = data[32 + prev_end + 8 : 32 + end_off]
-            try:
-                fields = _decode_app_infocus_protobuf(rec_payload)
-            except ValueError:
-                fields = {}
-            bundle_id = str(fields.get("bundle_id") or "")
-            if bundle_id:
-                abs_ts = fields.get("abs_ts")
-                ts_val = float(abs_ts) if isinstance(abs_ts, (int, float)) and abs_ts > 1e7 else rec_ts
-                if math.isfinite(ts_val) and 0 < ts_val < 2e10:
-                    dt = CF_EPOCH + timedelta(seconds=ts_val)
-                    reason = str(fields.get("launch_reason") or "")
-                    events.append(
-                        AppInFocusEvent(
-                            timestamp=dt,
-                            bundle_id=bundle_id,
-                            starting=bool(fields.get("starting", False)),
-                            launch_reason=reason,
-                            surface=classify_launch_reason(reason),
-                        )
-                    )
+        start = prev_end + 8  # Skip CRC32 + dataVersion
         prev_end = (end_off + 3) & ~3
+        if state != 1 or end_off <= start:
+            continue
+        try:
+            abs_ts, bundle, starting, raw_reason = _decode_app_infocus_protobuf(data[32 + start : 32 + end_off])
+        except ValueError:
+            continue
+        ts = abs_ts if abs_ts > 1e7 else rec_ts
+        if not bundle or not (0 < ts < 2e10) or ts < min_ts:
+            continue
+        dt = CF_EPOCH + timedelta(seconds=ts)
+        if since and dt < since:
+            continue
+        bundle_id = bundle.decode("utf-8", errors="ignore")
+        if bundle_id:
+            reason = raw_reason.decode("utf-8", errors="ignore")
+            events.append(AppInFocusEvent(
+                timestamp=dt, bundle_id=bundle_id, starting=starting,
+                launch_reason=reason, surface=classify_launch_reason(reason),
+            ))
     return events
 
 
 def discover_iphone_device_dir(remote_root: Path = DEFAULT_BIOME_REMOTE_DIR) -> Path | None:
     """Pick the remote Biome device directory with the richest iOS SpringBoard telemetry."""
-    if not remote_root.exists():
-        return None
     best_dir: Path | None = None
     best_score = -1
-    for child in sorted(remote_root.iterdir()):
+    try:
+        children = sorted(remote_root.iterdir())
+    except FileNotFoundError:
+        return None
+    for child in children:
         if not child.is_dir() or child.name.startswith("."):
             continue
-        files = [f for f in child.iterdir() if f.is_file() and not f.name.startswith(".")]
+        files = sorted(f for f in child.iterdir() if f.is_file() and not f.name.startswith("."))
         if not files:
             continue
         total_bytes = sum(f.stat().st_size for f in files)
         # Prefer devices containing iOS SpringBoard markers
-        sample = files[-1].read_bytes()[:65536]
+        for path in reversed(files):
+            with path.open("rb") as stream:
+                sample = stream.read(65536)
+            if sample.startswith(b"SEGB") and len(sample) >= 32 and struct.unpack_from("<I", sample, 4)[0]:
+                break
+        else:
+            continue
         ios_bonus = 10_000_000 if b"SpringBoard" in sample or b"com.apple.MobileSMS" in sample else 0
         score = total_bytes + ios_bonus
         if score > best_score:
@@ -348,23 +348,34 @@ def discover_iphone_device_dir(remote_root: Path = DEFAULT_BIOME_REMOTE_DIR) -> 
     return best_dir
 
 
-def load_device_events(device_dir: Path, since: datetime | None = None, until: datetime | None = None) -> list[AppInFocusEvent]:
-    events: list[AppInFocusEvent] = []
-    for f in sorted(device_dir.iterdir()):
-        if not f.is_file() or f.name.startswith("."):
+def load_device_events(
+    device_dir: Path, since: datetime | None = None, until: datetime | None = None, *, days: int | None = None,
+) -> list[AppInFocusEvent]:
+    if days is not None and not 1 <= days <= 36500:
+        raise ValueError("Lookback days must be between 1 and 36500.")
+    window = timedelta(days=days) if days is not None else None
+    # Newest segments usually come last. Only actual event timestamps advance the
+    # cutoff, so out-of-order syncs and backfilled segments still work.
+    chunks: list[list[AppInFocusEvent]] = []
+    for f in sorted(device_dir.iterdir(), reverse=True):
+        if f.name.startswith(".") or not f.is_file():
             continue
-        for ev in parse_segb_v2_file(f):
-            if since and ev.timestamp < since:
-                continue
-            if until and ev.timestamp > until:
-                continue
-            events.append(ev)
+        chunk = parse_segb_v2_file(f, since=since)
+        if until:
+            chunk = [ev for ev in chunk if ev.timestamp <= until]
+        if chunk and window:
+            cutoff = max(ev.timestamp for ev in chunk) - window
+            if since is None or cutoff > since:
+                since = cutoff
+        chunks.append(chunk)
+    events: list[AppInFocusEvent] = []
+    for chunk in reversed(chunks):
+        events.extend(ev for ev in chunk if not since or ev.timestamp >= since)
     events.sort(key=lambda e: e.timestamp)
     return events
 
 
-def _time_bucket(dt: datetime) -> str:
-    local_dt = dt.astimezone()
+def _time_bucket(local_dt: datetime) -> str:
     h = local_dt.hour
     if 5 <= h < 11:
         return "morning"
@@ -376,7 +387,10 @@ def _time_bucket(dt: datetime) -> str:
 
 
 def summarize_events(events: Iterable[AppInFocusEvent], device_id: str) -> BiomeSummary:
-    ev_list = sorted(events, key=lambda e: e.timestamp)
+    return summarize_sorted_events(sorted(events, key=lambda e: e.timestamp), device_id)
+
+
+def summarize_sorted_events(ev_list: list[AppInFocusEvent], device_id: str) -> BiomeSummary:
     if not ev_list:
         now = datetime.now(timezone.utc)
         return BiomeSummary(
@@ -419,7 +433,7 @@ def summarize_events(events: Iterable[AppInFocusEvent], device_id: str) -> Biome
                 weekday_opens[ev.bundle_id] += 1
             else:
                 weekend_opens[ev.bundle_id] += 1
-            buckets_by_app[ev.bundle_id][_time_bucket(ev.timestamp)] += 1
+            buckets_by_app[ev.bundle_id][_time_bucket(local_dt)] += 1
 
             if prev_user_app is not None:
                 prev_bid, prev_ts = prev_user_app
@@ -521,11 +535,11 @@ def analyze_biome(
             f"No synced iPhone Biome App.InFocus streams found under {remote_root}. "
             "Enable Screen Time -> Share Across Devices and grant Full Disk Access to your terminal."
         )
-    events = load_device_events(target_dir)
-    if days is not None and events:
-        cutoff = events[-1].timestamp - timedelta(days=days)
-        events = [e for e in events if e.timestamp >= cutoff]
-    return summarize_events(events, device_id=target_dir.name)
+    events = load_device_events(target_dir, days=days)
+    summary = summarize_sorted_events(events, device_id=target_dir.name)
+    if not summary.total_opens:
+        raise RuntimeError("No app launches in this window. Allow Screen Time to sync or try a longer --days window.")
+    return summary
 
 
 def compare_windows(before: BiomeSummary, after: BiomeSummary) -> DriftReport:

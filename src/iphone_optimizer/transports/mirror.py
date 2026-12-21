@@ -10,9 +10,12 @@ import subprocess
 import time
 from enum import Enum
 from pathlib import Path
+from threading import Timer
 from typing import Any
 
 from pydantic import BaseModel
+
+from .. import __version__
 
 # Calibrated 326x720 iPhone Mirroring point coordinates (iOS 26 / iPhone 15-17 Pro grid)
 SAFE_EMPTY_STRIP = (40, 592)      # Left of 'Q Search' pill: guaranteed empty for jiggle & folder dismiss
@@ -74,7 +77,10 @@ class MirrorTransport:
             )
         mirroir_cli = shutil.which("mirroir") or "/opt/homebrew/bin/mirroir"
         if Path(mirroir_cli).exists():
-            r = subprocess.run([mirroir_cli, "doctor"], capture_output=True, text=True, timeout=15)
+            try:
+                r = subprocess.run([mirroir_cli, "doctor"], capture_output=True, text=True, timeout=5)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                return MirrorHealth(installed=True, binary_path=bin_path, summary=f"mirroir doctor failed: {exc}")
             out = (r.stdout + "\n" + r.stderr).strip()
             ok = r.returncode == 0
             return MirrorHealth(
@@ -84,7 +90,7 @@ class MirrorTransport:
                 screen_live=ok,
                 summary=out.splitlines()[-1] if out else ("OK" if ok else "doctor failed"),
             )
-        return MirrorHealth(installed=True, binary_path=bin_path, doctor_ok=True, screen_live=False, summary="binary found")
+        return MirrorHealth(installed=True, binary_path=bin_path, summary="Cannot verify Mirroring: mirroir CLI not found.")
 
     def start(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
@@ -108,7 +114,7 @@ class MirrorTransport:
             {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "iphone-optimizer", "version": "0.1.0"},
+                "clientInfo": {"name": "iphone-optimizer", "version": __version__},
             },
         )
         self._notify("notifications/initialized", {})
@@ -145,16 +151,24 @@ class MirrorTransport:
             json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}) + "\n"
         )
         self._proc.stdin.flush()
-        while True:
-            line = self._proc.stdout.readline()
-            if not line:
-                raise HumanActionRequired(
-                    PauseReason.MIRROIR_UNAVAILABLE,
-                    "mirroir-mcp process closed unexpectedly. Verify iPhone Mirroring is running.",
-                )
-            msg = json.loads(line)
-            if msg.get("id") == req_id:
-                return msg
+        # Killing a hung child also unblocks readline on a partial JSON message.
+        timeout = Timer(30, self._proc.kill)
+        timeout.start()
+        try:
+            while True:
+                line = self._proc.stdout.readline()
+                if not line:
+                    raise HumanActionRequired(
+                        PauseReason.MIRROIR_UNAVAILABLE,
+                        "mirroir-mcp stopped or timed out. Check the Home Screen before resuming.",
+                    )
+                msg = json.loads(line)
+                if msg.get("id") == req_id:
+                    if "error" in msg:
+                        raise RuntimeError(f"mirroir-mcp {method} failed: {msg['error']}")
+                    return msg
+        finally:
+            timeout.cancel()
 
     def focus_mirror(self) -> None:
         if self.activate_window:
@@ -162,6 +176,7 @@ class MirrorTransport:
                 ["osascript", "-e", 'tell application "iPhone Mirroring" to activate'],
                 capture_output=True,
                 check=False,
+                timeout=5,
             )
             time.sleep(0.25)
 
@@ -214,6 +229,12 @@ class MirrorTransport:
         self.call_tool("press_home", {})
         time.sleep(wait)
 
+    def _label_point(self, text: str) -> tuple[int, int]:
+        for label, x, y in self.describe_screen():
+            if text.casefold() == label.casefold():
+                return x, y
+        raise RuntimeError(f"Could not find '{text}' in iPhone Mirroring. Check the screen and language.")
+
     def tap(self, x: int, y: int, wait: float = 0.6) -> None:
         self.focus_mirror()
         self.call_tool("tap", {"x": x, "y": y})
@@ -258,24 +279,18 @@ class MirrorTransport:
         self.enter_jiggle_mode()
         self.tap(*EDIT_BUTTON_PT, wait=0.7)
         # Tap "Add Widget" in Edit menu via OCR
-        elems = self.describe_screen()
-        add_pt = next(((x, y) for lbl, x, y in elems if "add widget" in lbl.lower()), (95, 115))
-        self.tap(*add_pt, wait=0.9)
+        self.tap(*self._label_point("Add Widget"), wait=0.9)
         # Tap Widget Gallery search bar
-        elems = self.describe_screen()
-        search_pt = next(((x, y) for lbl, x, y in elems if "search widgets" in lbl.lower()), (163, 145))
-        self.tap(*search_pt, wait=0.6)
+        self.tap(*self._label_point("Search Widgets"), wait=0.6)
         self.call_tool("type_text", {"text": query, "clear": True})
         time.sleep(0.9)
         elems = self.describe_screen()
-        hit = next(((x, y) for lbl, x, y in elems if query.lower() in lbl.lower() and y > 170), None)
+        hit = next(((x, y) for lbl, x, y in elems if query.casefold() == lbl.casefold() and y > 170), None)
         if not hit:
             self.press_home()
             return False
         self.tap(*hit, wait=0.9)
-        elems = self.describe_screen()
-        btn = next(((x, y) for lbl, x, y in elems if "add widget" in lbl.lower()), (163, 625))
-        self.tap(*btn, wait=0.9)
+        self.tap(*self._label_point("Add Widget"), wait=0.9)
         self.exit_jiggle_mode()
         return True
 
@@ -315,14 +330,19 @@ class MirrorTransport:
     def pull_app_from_app_library(self, app_name: str, target_pt: tuple[int, int]) -> bool:
         """Swipe to App Library, locate app via search/list OCR, hold 0.6s, drag left to Home Screen."""
         self.press_home()
+        # The drag returns to the page next to App Library. Stop rather than
+        # placing Page 1 icons on another page or typing into an unrelated app.
         self.swipe(300, 255, 20, 255, duration_ms=100, wait=1.0)
-        # Tap App Library search bar at top (162, 127)
-        self.tap(162, 127, wait=0.6)
+        search = next(((x, y) for label, x, y in self.describe_screen()
+                       if label.casefold() == "app library" and y < 170), None)
+        if not search:
+            raise RuntimeError("Expected App Library next to Page 1. Use one visible page in English or use Lockdown.")
+        self.tap(*search, wait=0.6)
         self.focus_mirror()
         self.call_tool("type_text", {"text": app_name, "clear": True})
         time.sleep(0.8)
         elems = self.describe_screen()
-        hit = next(((x, y) for lbl, x, y in elems if app_name.lower() in lbl.lower() and 150 <= y <= 400), None)
+        hit = next(((x, y) for lbl, x, y in elems if app_name.casefold() == lbl.casefold() and 150 <= y <= 400), None)
         if not hit:
             self.press_home()
             return False
