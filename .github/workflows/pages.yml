@@ -18,7 +18,7 @@ concurrency:
 jobs:
   prepare:
     # Only a release download needs macOS, to check its notarization ticket.
-    runs-on: ${{ inputs.download && 'macos-latest' || 'ubuntu-latest' }}
+    runs-on: ${{ inputs.download && 'macos-15' || 'ubuntu-latest' }}
     if: github.ref == 'refs/heads/main'
     steps:
       - uses: actions/checkout@v4
