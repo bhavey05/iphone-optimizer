@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from enum import Enum
+from importlib.util import find_spec
 
 from pydantic import BaseModel, Field
 
@@ -85,7 +86,11 @@ def negotiate_transport(
         requested == ExecutionMode.AUTO and best_ld and not (needs_widgets or needs_hidden_pages)
     ):
         if not best_ld:
-            raise RuntimeError("Install the lockdown extra and connect one trusted iPhone over Wi-Fi or USB.")
+            raise RuntimeError(
+                "No trusted iPhone found. Connect one by USB, unlock it and tap Trust, or turn on Finder Wi-Fi sync."
+                if find_spec("pymobiledevice3") else
+                "The device driver is missing. Install the `lockdown` extra, then connect a trusted iPhone."
+            )
         followups: list[str] = []
         if needs_widgets:
             followups.append("Add/stack Smart Stack widgets into the reserved top 2 rows on Page 1.")

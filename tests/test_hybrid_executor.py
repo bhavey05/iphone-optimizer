@@ -84,7 +84,10 @@ class _FakeMirror:
     def describe_screen(self) -> list[tuple[str, int, int]]:
         return [("Google Calendar", 91, 244), ("Gmail", 55, 322)]
 
-    def add_widget(self, query: str) -> bool:
+    def press_home(self) -> None:
+        pass
+
+    def add_widget(self, query: str, on_change) -> None:
         if self.fail_once and self.added_widgets:
             self.fail_once = False
             raise HumanActionRequired(
@@ -92,9 +95,9 @@ class _FakeMirror:
                 "Approve Touch ID on Mac, then resume.",
             )
         self.added_widgets.append(query)
-        return True
+        on_change(query, True)
 
-    def hide_pages_in_edit_pages(self, indices: list[int]) -> None:
+    def hide_pages_in_edit_pages(self, indices: list[int], on_change) -> None:
         self.hidden_pages.extend(indices)
 
 
@@ -189,6 +192,8 @@ async def test_typed_backup_and_restore_are_bound_to_original_device(tmp_path, m
     restore = AsyncMock(return_value={"restored": True})
     monkeypatch.setattr(service, "probe_capabilities", probe)
     monkeypatch.setattr(LockdownTransport, "restore_archive", restore)
+    current = LayoutState(dock=[AppItem(bundle_id="com.google.Gmail")])
+    monkeypatch.setattr(LockdownTransport, "read_layout", AsyncMock(return_value=(current, [["com.google.Gmail"]], {})))
     preview = await service.run_restore(record.run_id, tmp_path)
     assert preview["dry_run"] and not preview["restored"]
     probe.assert_not_awaited()
@@ -197,8 +202,16 @@ async def test_typed_backup_and_restore_are_bound_to_original_device(tmp_path, m
         await service.run_restore(record.run_id, tmp_path, confirm=True)
     restore.assert_not_awaited()
     caps.lockdown_devices.append(LockdownDeviceInfo(udid="original", connection_type="USB"))
-    assert (await service.run_restore(record.run_id, tmp_path, confirm=True))["restored"]
+    result = await service.run_restore(record.run_id, tmp_path, confirm=True)
+    assert result["restored"]
     restore.assert_awaited_once_with([[], [raw]])
+    # The replaced layout is itself restorable.
+    safety = tmp_path / "backups" / result["safety_backup"]
+    assert plistlib.loads((safety / "raw_icon_state.plist").read_bytes()) == [["com.google.Gmail"]]
+    assert next(b for b in ex.list_backups() if b["id"] == safety.name)["reason"] == "before_restore"
+    restore.side_effect = ConnectionError()
+    with pytest.raises(RuntimeError, match="previous layout is saved as backup"):
+        await service.run_restore(record.run_id, tmp_path, confirm=True)
     with pytest.raises(ValueError, match="not a path"):
         await service.run_restore("../other", tmp_path, confirm=True)
 

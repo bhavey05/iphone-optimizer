@@ -5,14 +5,32 @@ from __future__ import annotations
 import asyncio
 import json
 import plistlib
-from datetime import timedelta
+import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from pydantic import BaseModel
+
 from .demo import DEMO_DEVICE
-from .executor.runner import DEFAULT_STATE_DIR, HybridExecutor, RunRecord, RunStatus, StepStatus, check_id
-from .model.layout import placed_bundle_ids, validate_layout
-from .optimizer.engine import DEFAULT_DISTRACTION_BUNDLES, OptimizationPlan, OptimizerConfig, OptimizerEngine
+from .executor.runner import (
+    DEFAULT_STATE_DIR,
+    RESUMABLE,
+    HybridExecutor,
+    RunRecord,
+    StepStatus,
+    check_id,
+    exclusive,
+    write_atomic,
+)
+from .model.layout import layout_changes, placed_bundle_ids, preserve_widgets, validate_layout
+from .optimizer.engine import (
+    DEFAULT_DISTRACTION_BUNDLES,
+    OptimizationPlan,
+    OptimizerConfig,
+    OptimizerEngine,
+    fit_to_device,
+)
 from .telemetry.biome import (
     DEFAULT_BIOME_REMOTE_DIR,
     BiomeSummary,
@@ -72,10 +90,12 @@ def build_optimization_plan(
     keep_in_library: list[str] | None = None,
     smart_stacks: int = 2,
     remote_root: Path = DEFAULT_BIOME_REMOTE_DIR,
+    allow_on_home: list[str] | None = None,
 ) -> tuple[BiomeSummary, OptimizationPlan]:
-    hidden = set(DEFAULT_DISTRACTION_BUNDLES)
-    if keep_in_library:
-        hidden.update(keep_in_library)
+    allowed, kept = set(allow_on_home or []), set(keep_in_library or [])
+    if allowed & kept:
+        raise ValueError("Apps cannot be both allowed and kept in App Library: " + ", ".join(sorted(allowed & kept)))
+    hidden = (DEFAULT_DISTRACTION_BUNDLES - allowed) | kept
     cfg = OptimizerConfig(
         smart_stacks=smart_stacks,
         keep_in_library=hidden,
@@ -88,13 +108,44 @@ def build_optimization_plan(
     return summary, plan
 
 
+class SavedPlan(BaseModel):
+    """A plan a client can confirm by ID, with the transport it was previewed on."""
+
+    plan: OptimizationPlan
+    mode: ExecutionMode | None = None
+    udid: str | None = None
+
+
+def save_plan(plan: OptimizationPlan, transport: TransportPlan | None = None, state_dir: Path = DEFAULT_STATE_DIR) -> str:
+    folder = state_dir / "plans"
+    plan_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
+    live = transport is not None and not transport.preview_only
+    saved = SavedPlan(
+        plan=plan, mode=transport.selected_mode if live else None,
+        udid=transport.lockdown_device.udid if live and transport.lockdown_device else None,
+    )
+    write_atomic(folder / f"{plan_id}.json", saved.model_dump_json().encode())
+    for old in sorted(folder.glob("*.json"))[:-20]:
+        old.unlink(missing_ok=True)
+    return plan_id
+
+
+def load_plan(plan_id: str, state_dir: Path = DEFAULT_STATE_DIR) -> SavedPlan:
+    path = state_dir / "plans" / f"{check_id(plan_id)}.json"
+    if not path.is_file():
+        raise FileNotFoundError(f"Plan '{plan_id}' not found. Generate and preview a new plan.")
+    return SavedPlan.model_validate_json(path.read_text())
+
+
 async def run_apply(
     plan: OptimizationPlan,
     mode: ExecutionMode = ExecutionMode.AUTO,
     dry_run: bool = True,
     state_dir: Path = DEFAULT_STATE_DIR,
     expected_udid: str | None = None,
+    reviewed: bool = False,
 ) -> tuple[TransportPlan, RunRecord]:
+    """Preview or run a plan. With reviewed=True, stop if the plan no longer fits the phone exactly."""
     if plan.device_id == DEMO_DEVICE:
         raise ValueError("Demo plans are for preview only. Run `iphone-opt plan` for your own layout.")
     if not placed_bundle_ids(plan.target_layout):
@@ -127,27 +178,37 @@ async def run_apply(
         if transport_plan.uses_lockdown and transport_plan.lockdown_device
         else None
     )
+    snapshot = changes = None
+    if ld is not None:
+        snapshot = before, _, installed = await ld.read_layout()
+        plan, unavailable = fit_to_device(plan, installed)
+        if unavailable and reviewed:
+            raise RuntimeError(f"No longer available on this iPhone: {', '.join(unavailable)}. Review the plan again before applying.")
+        if not placed_bundle_ids(plan.target_layout):
+            raise RuntimeError("None of the planned apps are on this iPhone. Check that the right phone is connected.")
+        changes = layout_changes(before, preserve_widgets(plan.target_layout, before), unavailable)
     mirror = MirrorTransport() if (transport_plan.uses_mirror and not dry_run) else None
     executor = HybridExecutor(state_dir=state_dir, lockdown=ld, mirror=mirror)
+    executor.snapshot = snapshot
     try:
-        record = await executor.execute_plan(plan, transport_plan, dry_run=dry_run)
+        record = await executor.execute_plan(plan, transport_plan, dry_run=dry_run, changes=changes)
     finally:
         if mirror is not None:
             mirror.close()
     return transport_plan, record
 
 
-async def run_resume(run_id: str, state_dir: Path = DEFAULT_STATE_DIR) -> RunRecord:
+async def run_resume(run_id: str, state_dir: Path = DEFAULT_STATE_DIR, skip: bool = False) -> RunRecord:
     executor = HybridExecutor(state_dir=state_dir)
     existing = executor.load_run(run_id)
-    if existing.status != RunStatus.PAUSED_FOR_HUMAN:
+    if existing.status not in RESUMABLE:
         return await executor.resume_run(run_id)
     if any(s.kind == "lockdown_apply" and s.status != StepStatus.COMPLETED for s in existing.steps):
         executor.lockdown = await _paired_device(existing.lockdown_udid)
     mirror = MirrorTransport() if existing.mode in (ExecutionMode.HYBRID, ExecutionMode.MIRROR) else None
     executor.mirror = mirror
     try:
-        return await executor.resume_run(run_id)
+        return await executor.resume_run(run_id, skip=skip)
     finally:
         if mirror is not None:
             mirror.close()
@@ -170,7 +231,11 @@ async def run_restore(
     manifest = bdir / "manifest.json"
     if not manifest.is_file():
         raise FileNotFoundError(f"Backup '{backup_id}' not found under {state_dir / 'backups'}")
-    meta = json.loads(manifest.read_text())
+    try:
+        meta = dict(json.loads(manifest.read_text()))
+    except (ValueError, TypeError):
+        # The archive is a separate file, so it can still be used once the user names the phone.
+        meta = {"lockdown_backup": True, "mode": "unknown"}
     if meta.get("mode") == ExecutionMode.MIRROR.value:
         return {
             "restored": False,
@@ -192,16 +257,26 @@ async def run_restore(
             "restored": False, "dry_run": True, "backup_id": backup_id,
             "created_at": meta.get("created_at"), "mode": meta.get("mode"),
             "instructions": "Restore replaces the current Home Screen. Confirm to restore on the original iPhone."
-            + ("" if original else " This legacy JSON backup also requires the original --udid from doctor --json."),
+            + ("" if original else " This backup does not name its iPhone. Pass the original --udid from doctor --json."),
         }
     if not original and not udid:
-        raise ValueError("Legacy backup: pass the original iPhone's --udid from `iphone-opt doctor --json`.")
+        raise ValueError("This backup does not name its iPhone: pass the original iPhone's --udid from `iphone-opt doctor --json`.")
     try:
         archive = plistlib.loads(raw_file.read_bytes()) if raw_file.is_file() else json.loads(legacy.read_text())
     except plistlib.InvalidFileException as exc:
         raise ValueError("The icon archive is corrupt.") from exc
     ld = await _paired_device(original or udid)
-    return await ld.restore_archive(archive)
+    with exclusive(state_dir):
+        # The current layout may be the one the user wants back, so save it before replacing it.
+        state, raw, _ = await ld.read_layout()
+        safety_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
+        HybridExecutor(state_dir).save_backup(safety_id, state, raw, ld.udid or "", reason="before_restore")
+        try:
+            result = await ld.restore_archive(archive)
+        except Exception as exc:
+            reason = str(exc) or f"The restore stopped ({type(exc).__name__})."
+            raise RuntimeError(f"{reason} The previous layout is saved as backup {safety_id}.") from exc
+    return {**result, "safety_backup": safety_id}
 
 
 def run_drift_audit(recent_days: int = 7, remote_root: Path = DEFAULT_BIOME_REMOTE_DIR) -> DriftReport:

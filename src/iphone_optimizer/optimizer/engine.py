@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from typing import Any
 
 from pydantic import BaseModel, Field
 
 from ..model.layout import (
+    NEVER_ON_HOME_SCREEN,
     AppItem,
     FolderItem,
     GridItem,
     LayoutState,
     SmartStackSpec,
     WidgetSize,
+    can_place,
+    pin_apps,
     placed_bundle_ids,
 )
 from ..telemetry.biome import BiomeSummary, LaunchSurface
@@ -107,7 +111,7 @@ class OptimizerEngine:
         metrics_by_id = {a.bundle_id: a for a in summary.apps}
         eligible = [
             a for a in summary.apps
-            if a.bundle_id not in self.config.keep_in_library and a.opens >= 3
+            if a.bundle_id not in self.config.keep_in_library | NEVER_ON_HOME_SCREEN and a.opens >= 3
         ]
 
         # 1. Pick Dock (4 highest manual-launch + co-usage core loop apps)
@@ -184,12 +188,7 @@ class OptimizerEngine:
 
         # Reserve cells 0..(widget_slots-1) as explicit fixedLocations grid pins for USB setIconState
         # so the Mirroring pass drops Smart Stacks straight into the open top 2 rows!
-        page1_pins: dict[str, int] = {}
-        if widget_slots > 0:
-            for idx, item in enumerate(page1_items):
-                cell = widget_slots + idx
-                if isinstance(item, AppItem):
-                    page1_pins[item.bundle_id] = cell
+        page1_pins = pin_apps(page1_items, widget_slots)
 
         pages: list[list[GridItem]] = [page1_items]
         pins: list[dict[str, int]] = [page1_pins] if page1_pins else []
@@ -319,6 +318,53 @@ class OptimizerEngine:
             )
             hints.append(f"Weekend Focus candidates (weekend-skewed): {names}")
         return hints
+
+
+def fit_to_device(plan: OptimizationPlan, installed_apps: dict[str, dict[str, Any]]) -> tuple[OptimizationPlan, list[str]]:
+    """Drop apps this iPhone cannot place, use its own app names, and report what was dropped.
+
+    Screen Time keeps apps that were since deleted, so a plan can name apps that no longer exist.
+    """
+    dropped: list[str] = []
+
+    def keep(apps: list[AppItem]) -> list[AppItem]:
+        out = []
+        for app in apps:
+            if can_place(app.bundle_id, installed_apps):
+                name = installed_apps[app.bundle_id].get("CFBundleDisplayName") or app.display_name
+                out.append(app.model_copy(update={"display_name": str(name)}))
+            else:
+                dropped.append(app.display_name or app.bundle_id)
+        return out
+
+    def fit(row: list[GridItem]) -> list[GridItem]:
+        out: list[GridItem] = []
+        for item in row:
+            if isinstance(item, AppItem):
+                out += keep([item])
+            elif isinstance(item, FolderItem):
+                pages = [page for page in map(keep, item.pages) if page]
+                members = [app for page in pages for app in page]
+                out += [item.model_copy(update={"pages": pages})] if len(members) > 1 else members
+            else:
+                out.append(item)
+        return out
+
+    layout = plan.target_layout
+    installed_widgets = {name for bid, name in WIDGET_CAPABLE_BUNDLES.items() if bid in installed_apps}
+    known_widgets = set(WIDGET_CAPABLE_BUNDLES.values())
+    stacks = []
+    for stack in layout.smart_stacks_to_create:
+        widgets = [w for w in stack.widgets if w in installed_widgets or w not in known_widgets]
+        if widgets:
+            stacks.append(stack.model_copy(update={"widgets": widgets}))
+    pages = [fit(page) for page in layout.pages]
+    pins = [pin_apps(pages[0], 8 if stacks else 0), *layout.pins[1:]] if layout.pins and pages else layout.pins
+    target = layout.model_copy(update={
+        "dock": fit(layout.dock), "pages": pages, "pins": pins, "smart_stacks_to_create": stacks,
+        "app_library": [app for app in layout.app_library if can_place(app.bundle_id, installed_apps)],
+    })
+    return plan.model_copy(update={"target_layout": target, "ascii_preview": render_ascii_layout(target)}), dropped
 
 
 def render_ascii_layout(layout: LayoutState) -> str:

@@ -2,19 +2,30 @@
 
 from __future__ import annotations
 
+import asyncio
+import fcntl
 import json
 import plistlib
 import re
 import tempfile
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
 
 from pydantic import BaseModel, Field
 
-from ..model.layout import AppItem, FolderItem, LayoutState, preserve_widgets
+from ..model.layout import (
+    AppItem,
+    FolderItem,
+    LayoutChanges,
+    LayoutState,
+    from_icon_state,
+    layout_matches,
+    preserve_widgets,
+)
 from ..optimizer.engine import OptimizationPlan
 from ..transports.lockdown import LockdownTransport
 from ..transports.mirror import (
@@ -25,6 +36,8 @@ from ..transports.mirror import (
     WIDGET_SLOT_TOP_RIGHT,
     HumanActionRequired,
     MirrorTransport,
+    OnChange,
+    PauseReason,
 )
 from ..transports.negotiator import ExecutionMode, TransportPlan
 
@@ -37,20 +50,47 @@ def check_id(value: str) -> str:
     return value
 
 
+def write_atomic(path: Path, data: bytes) -> None:
+    """Replace a file in one step, so a crash never leaves a half-written checkpoint or backup."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".", delete=False) as stream:
+        stream.write(data)
+    Path(stream.name).replace(path)
+
+
+@contextmanager
+def exclusive(state_dir: Path) -> Iterator[None]:
+    """Allow one live change at a time across the app, CLI and MCP server. The OS drops the lock on a crash."""
+    state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (state_dir / "lock").open("w") as stream:
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("Another layout change is in progress. Wait for it to finish, then try again.") from exc
+        yield
+
+
 class StepStatus(str, Enum):
     PENDING = "pending"
+    RUNNING = "running"
     COMPLETED = "completed"
     SKIPPED = "skipped"
     FAILED = "failed"
     PAUSED = "paused"
+    INTERRUPTED = "interrupted"
 
 
 class RunStatus(str, Enum):
     DRY_RUN = "dry_run"
     RUNNING = "running"
     PAUSED_FOR_HUMAN = "paused_for_human"
+    INTERRUPTED = "interrupted"
     COMPLETED = "completed"
     FAILED = "failed"
+
+
+# A run still marked RUNNING was killed: resume_run holds the lock when it checks this.
+RESUMABLE = (RunStatus.PAUSED_FOR_HUMAN, RunStatus.INTERRUPTED, RunStatus.RUNNING)
 
 
 class ExecutionStep(BaseModel):
@@ -75,6 +115,8 @@ class RunRecord(BaseModel):
     pause_guidance: str | None = None
     manual_followups: list[str] = Field(default_factory=list)
     plan: OptimizationPlan
+    changes: LayoutChanges | None = None
+    layout_before: LayoutState | None = Field(default=None, exclude=True)
     steps: list[ExecutionStep] = Field(default_factory=list)
 
 
@@ -181,6 +223,8 @@ class HybridExecutor:
         self.backups_dir = state_dir / "backups"
         self.lockdown = lockdown
         self.mirror = mirror
+        # A (layout, raw archive, installed apps) read made just before the run, to avoid a second one.
+        self.snapshot: tuple[LayoutState, Any, dict[str, dict[str, Any]]] | None = None
         self._installed_cache: dict[str, dict[str, Any]] | None = None
         self._layout_before: LayoutState | None = None
 
@@ -190,11 +234,7 @@ class HybridExecutor:
     def save_run(self, record: RunRecord) -> Path:
         record.updated_at = datetime.now(timezone.utc)
         p = self._run_path(record.run_id)
-        self.runs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        payload = record.model_dump_json()
-        with tempfile.NamedTemporaryFile(dir=self.runs_dir, delete=False) as stream:
-            stream.write(payload.encode())
-        Path(stream.name).replace(p)
+        write_atomic(p, record.model_dump_json().encode())
         return p
 
     def load_run(self, run_id: str) -> RunRecord:
@@ -206,6 +246,28 @@ class HybridExecutor:
             raise ValueError("Run ID does not match the checkpoint.")
         return record
 
+    def latest_run(self) -> RunRecord | None:
+        """The most recent live run, if its checkpoint is readable."""
+        for path in sorted(self.runs_dir.glob("*.json"), reverse=True):
+            try:
+                return self.load_run(path.stem)
+            except ValueError:
+                continue
+        return None
+
+    def save_backup(self, backup_id: str, state: LayoutState, raw: Any, udid: str, **meta: Any) -> dict[str, Any]:
+        """Save a restorable icon archive. The manifest goes last, so an incomplete backup is never listed."""
+        folder = self.backups_dir / check_id(backup_id)
+        write_atomic(folder / "layout_before.json", json.dumps(state.model_dump(), default=str, indent=2).encode())
+        # Widget payloads can include raw bytes and dates. JSON loses these types.
+        write_atomic(folder / "raw_icon_state.plist", plistlib.dumps(raw, fmt=plistlib.FMT_BINARY))
+        manifest = {
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "mode": ExecutionMode.LOCKDOWN.value, "lockdown_udid": udid, "lockdown_backup": True, **meta,
+        }
+        write_atomic(folder / "manifest.json", json.dumps(manifest, indent=2).encode())
+        return manifest
+
     def list_backups(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         if not self.backups_dir.exists():
@@ -216,16 +278,19 @@ class HybridExecutor:
             manifest = d / "manifest.json"
             if not manifest.is_file():
                 continue
-            meta = json.loads(manifest.read_text())
-            out.append(
-                {
-                    "id": d.name,
-                    "path": str(d),
-                    "has_lockdown_archive": any((d / f"raw_icon_state.{ext}").is_file() for ext in ("plist", "json")),
-                    "created_at": meta.get("created_at", d.name),
-                    "mode": meta.get("mode", "unknown"),
-                }
-            )
+            entry = {
+                "id": d.name,
+                "path": str(d),
+                "has_lockdown_archive": any((d / f"raw_icon_state.{ext}").is_file() for ext in ("plist", "json")),
+                "created_at": d.name,
+                "mode": "unknown",
+            }
+            try:
+                meta = dict(json.loads(manifest.read_text()))
+                entry |= {k: meta[k] for k in ("created_at", "mode", "lockdown_udid", "reason") if meta.get(k)}
+            except (OSError, ValueError, TypeError):
+                entry["error"] = "Unreadable manifest"
+            out.append(entry)
         return out
 
     async def execute_plan(
@@ -233,6 +298,7 @@ class HybridExecutor:
         plan: OptimizationPlan,
         transport: TransportPlan,
         dry_run: bool = True,
+        changes: LayoutChanges | None = None,
     ) -> RunRecord:
         if transport.preview_only and not dry_run:
             raise ValueError("An offline transport preview cannot execute on a device.")
@@ -243,6 +309,11 @@ class HybridExecutor:
             for stack in plan.target_layout.smart_stacks_to_create:
                 followups.append(f"Arrange {', '.join(stack.widgets)} at {stack.slot_name}; drag widgets together to stack.")
             followups.append("Check app and widget positions on the iPhone; visible labels cannot verify every placement.")
+        target = plan.target_layout
+        if transport.uses_lockdown and target.smart_stacks_to_create and any(
+            isinstance(item, FolderItem) for page in target.pages[:1] for item in page
+        ):
+            followups.append("Check that no folder moved into the empty top rows. The readback cannot verify gaps.")
         record = RunRecord(
             run_id=run_id,
             mode=transport.selected_mode,
@@ -250,47 +321,75 @@ class HybridExecutor:
             status=RunStatus.DRY_RUN if dry_run else RunStatus.RUNNING,
             manual_followups=followups,
             plan=plan,
+            changes=changes,
+            layout_before=self.snapshot[0] if self.snapshot else None,
             steps=steps,
         )
         if dry_run:
             return record
-        self.save_run(record)
-        return await self._run_steps(record)
+        with exclusive(self.state_dir):
+            self.save_run(record)
+            return await self._run_steps(record)
 
-    async def resume_run(self, run_id: str) -> RunRecord:
-        record = self.load_run(run_id)
-        if record.status == RunStatus.COMPLETED:
-            return record
-        if record.status != RunStatus.PAUSED_FOR_HUMAN:
-            raise ValueError("Only paused live runs can resume. Review a new dry-run before using apply --confirm.")
-        record.status = RunStatus.RUNNING
-        record.pause_reason = None
-        record.pause_guidance = None
-        for step in record.steps:
-            if step.status == StepStatus.PAUSED:
-                step.status = StepStatus.PENDING
+    async def resume_run(self, run_id: str, skip: bool = False) -> RunRecord:
+        if self.load_run(run_id).status == RunStatus.COMPLETED:
+            return self.load_run(run_id)
+        with exclusive(self.state_dir):
+            record = self.load_run(run_id)
+            if record.status not in RESUMABLE:
+                raise ValueError("Only paused or interrupted live runs can resume. Review a new dry-run before using apply --confirm.")
+            if skip:
+                step = next((s for s in record.steps if s.status not in (StepStatus.COMPLETED, StepStatus.SKIPPED)), None)
+                if step is None or record.status != RunStatus.PAUSED_FOR_HUMAN or not step.kind.startswith("mirror_"):
+                    raise ValueError("Only a paused Mirroring step can be skipped.")
+                step.status = StepStatus.SKIPPED
                 step.error = None
-        self.save_run(record)
-        return await self._run_steps(record)
+                record.manual_followups.append(f"Skipped, finish by hand: {step.description}")
+            record.status = RunStatus.RUNNING
+            record.pause_reason = None
+            record.pause_guidance = None
+            self.save_run(record)
+            return await self._run_steps(record)
+
+    async def compare_with_phone(self, record: RunRecord) -> str:
+        """Read the phone after an interrupted write: applied, unchanged, or different from both layouts."""
+        archive = self.backups_dir / record.run_id / "raw_icon_state.plist"
+        if self.lockdown is None or not archive.is_file():
+            raise RuntimeError("Missing backup or iPhone connection. Start a new apply.")
+        before = from_icon_state(plistlib.loads(archive.read_bytes()))
+        current, _, self._installed_cache = await self.lockdown.read_layout()
+        self._layout_before = before
+        if layout_matches(preserve_widgets(record.plan.target_layout, before), current):
+            return "applied"
+        return "unchanged" if layout_matches(before, current) else "different"
 
     async def _run_steps(self, record: RunRecord) -> RunRecord:
         for step in record.steps:
             if step.status in (StepStatus.COMPLETED, StepStatus.SKIPPED):
                 continue
+            retry = step.status != StepStatus.PENDING
+            step.status = StepStatus.RUNNING
+            self.save_run(record)
             try:
-                step.result = await self._execute_single_step(record, step)
+                step.result = await self._execute_single_step(record, step, retry)
                 step.status = StepStatus.COMPLETED
                 step.error = None
                 self.save_run(record)
             except HumanActionRequired as exc:
-                step.status = StepStatus.PAUSED
-                step.error = exc.guidance
-                record.status = RunStatus.PAUSED_FOR_HUMAN
-                record.pause_reason = exc.reason.value
-                record.pause_guidance = exc.guidance
-                self.save_run(record)
-                return record
+                return self._pause(record, step, self._settle_uncertain(record, step) or exc)
+            except asyncio.CancelledError:
+                self._interrupt(record, step, "Stopped before the step finished.")
+                raise
             except Exception as exc:
+                # Checks raise RuntimeError or ValueError. Anything else during a write is a lost
+                # connection, so the phone may or may not have the new layout.
+                if step.kind == "lockdown_apply" and not isinstance(exc, (RuntimeError, ValueError)):
+                    self._interrupt(record, step, f"Lost the connection during the write ({type(exc).__name__}).")
+                    return record
+                if step.kind.startswith("mirror_") and self.mirror is not None and isinstance(exc, (RuntimeError, OSError)):
+                    return self._pause(record, step, self._settle_uncertain(record, step) or HumanActionRequired(
+                        PauseReason.MIRROIR_UNAVAILABLE, f"{exc} Check iPhone Mirroring, then resume.",
+                    ))
                 step.status = StepStatus.FAILED
                 step.error = str(exc)
                 record.status = RunStatus.FAILED
@@ -301,42 +400,102 @@ class HybridExecutor:
         self.save_run(record)
         return record
 
-    async def _execute_single_step(self, record: RunRecord, step: ExecutionStep) -> dict[str, Any]:
+    def _pause(self, record: RunRecord, step: ExecutionStep, need: HumanActionRequired) -> RunRecord:
+        step.status = StepStatus.PAUSED
+        step.error = need.guidance
+        record.status = RunStatus.PAUSED_FOR_HUMAN
+        record.pause_reason = need.reason.value
+        record.pause_guidance = need.guidance
+        self.save_run(record)
+        return record
+
+    def _settle_uncertain(self, record: RunRecord, step: ExecutionStep) -> HumanActionRequired | None:
+        """If a gesture stopped halfway, count it as done and ask. Repeating it could add a duplicate."""
+        key = {"mirror_pull_app": "placed", "mirror_create_stack": "widgets_added", "mirror_hide_pages": "hidden_pages"}.get(step.kind)
+        if key is None or "uncertain" not in step.result:
+            return None
+        self._tracker(record, step, key)(step.result["uncertain"], True)
+        return HumanActionRequired(
+            PauseReason.CHECK_PLACEMENT,
+            f"This step stopped partway: {step.description}. Check the iPhone, finish it by hand if needed, then resume.",
+        )
+
+    def _interrupt(self, record: RunRecord, step: ExecutionStep, error: str) -> None:
+        step.status = StepStatus.INTERRUPTED
+        step.error = error
+        record.status = RunStatus.INTERRUPTED
+        record.pause_guidance = "Reconnect the iPhone, then resume. The run checks what was applied before it continues."
+        self.save_run(record)
+
+    async def _on_screen(self, fn: Callable[..., Any], *args: Any) -> Any:
+        """Run blocking gestures in a thread. On cancel, wait until the finger is up before returning."""
+        task = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            self.mirror.cancel()
+            await asyncio.wait([task])
+            if not task.cancelled():
+                task.exception()
+            raise
+
+    def _tracker(self, record: RunRecord, step: ExecutionStep, key: str) -> OnChange:
+        """Checkpoint around each gesture that must not be repeated."""
+        def on_change(item: Any, finished: bool) -> None:
+            if finished:
+                step.result.pop("uncertain", None)
+                step.result.setdefault(key, []).append(item)
+            else:
+                step.result["uncertain"] = item
+            self.save_run(record)
+
+        return on_change
+
+    async def _execute_single_step(self, record: RunRecord, step: ExecutionStep, retry: bool = False) -> dict[str, Any]:
+        # Set only if the last process stopped before it could ask.
+        if check := self._settle_uncertain(record, step):
+            raise check
+        if retry and step.kind.startswith("mirror_") and self.mirror is not None:
+            await self._on_screen(self.mirror.press_home)
+
         if step.kind == "backup":
             bdir = self.backups_dir / record.run_id
-            bdir.mkdir(mode=0o700, parents=True, exist_ok=True)
             record.backup_dir = str(bdir)
-            (bdir / "plan.json").write_text(record.plan.model_dump_json(indent=2))
-            manifest: dict[str, Any] = {
-                "created_at": datetime.now(timezone.utc).isoformat(),
-                "mode": record.mode.value,
-                "device_id": record.plan.device_id,
-            }
-            if step.params.get("uses_lockdown"):
-                if self.lockdown is None or not record.lockdown_udid:
-                    raise RuntimeError("Cannot start without a paired device for backup.")
-                layout_state, raw_state, installed = await self.lockdown.read_layout()
-                self._installed_cache = installed
-                self._layout_before = layout_state
-                (bdir / "layout_before.json").write_text(json.dumps(layout_state.model_dump(), default=str, indent=2))
-                # Widget payloads can include raw bytes and dates. JSON loses these types.
-                (bdir / "raw_icon_state.plist").write_bytes(plistlib.dumps(raw_state, fmt=plistlib.FMT_BINARY))
-                manifest["lockdown_udid"] = record.lockdown_udid
-                manifest["lockdown_backup"] = True
+            write_atomic(bdir / "plan.json", record.plan.model_dump_json(indent=2).encode())
+            meta: dict[str, Any] = {"mode": record.mode.value, "device_id": record.plan.device_id}
             if step.params.get("uses_mirror"):
                 if self.mirror is None:
                     raise RuntimeError("Cannot start without iPhone Mirroring for backup.")
-                elems = self.mirror.describe_screen()
+                elems = await self._on_screen(self.mirror.describe_screen)
                 if not elems:
-                    raise RuntimeError("No labels detected. Show the Home Screen in iPhone Mirroring and try again.")
-                (bdir / "mirror_ocr_before.json").write_text(
-                    json.dumps([{"text": t, "x": x, "y": y} for t, x, y in elems], indent=2)
-                )
-                manifest["mirror_ocr_backup"] = True
-            (bdir / "manifest.json").write_text(json.dumps(manifest, indent=2))
-            return {"backup_dir": str(bdir), **manifest}
+                    raise HumanActionRequired(
+                        PauseReason.SCREEN_MISMATCH,
+                        "No labels detected. Show the Home Screen in iPhone Mirroring, then resume.",
+                    )
+                labels = [{"text": t, "x": x, "y": y} for t, x, y in elems]
+                write_atomic(bdir / "mirror_ocr_before.json", json.dumps(labels, indent=2).encode())
+                meta["mirror_ocr_backup"] = True
+            if step.params.get("uses_lockdown"):
+                if self.lockdown is None or not record.lockdown_udid:
+                    raise RuntimeError("Cannot start without a paired device for backup.")
+                state, raw, self._installed_cache = self.snapshot or await self.lockdown.read_layout()
+                self.snapshot = None
+                self._layout_before = state
+                meta = self.save_backup(record.run_id, state, raw, record.lockdown_udid, **meta)
+            else:
+                meta["created_at"] = datetime.now(timezone.utc).isoformat()
+                write_atomic(bdir / "manifest.json", json.dumps(meta, indent=2).encode())
+            return {"backup_dir": str(bdir), **meta}
 
         if step.kind == "lockdown_apply":
+            if retry:
+                found = await self.compare_with_phone(record)
+                if found == "applied":
+                    return {"verified": True, "recovered": True}
+                if found == "different":
+                    raise RuntimeError(
+                        f"The Home Screen matches neither the plan nor the backup. Inspect it, then restore backup {record.run_id} if needed."
+                    )
             if self.lockdown is None or self._layout_before is None:
                 raise RuntimeError("Missing live backup. Start a new apply before writing the layout.")
             target = preserve_widgets(record.plan.target_layout, self._layout_before)
@@ -348,13 +507,16 @@ class HybridExecutor:
         if step.kind == "mirror_pull_app":
             if self.mirror is None:
                 raise RuntimeError("MirrorTransport not configured for mirror_pull_app step.")
-            ok = self.mirror.pull_app_from_app_library(
-                step.params["app_name"],
-                (int(step.params["x"]), int(step.params["y"])),
-            )
-            if not ok:
-                raise RuntimeError(f"Could not locate '{step.params['app_name']}' in App Library.")
-            return {"placed": ok, "app_name": step.params["app_name"]}
+            name = step.params["app_name"]
+            if not step.result.get("placed"):
+                point = (int(step.params["x"]), int(step.params["y"]))
+                found = await self._on_screen(
+                    self.mirror.pull_app_from_app_library, name, point, self._tracker(record, step, "placed"),
+                )
+                if found == "elsewhere":
+                    record.manual_followups.append(f"'{name}' was already on the Home Screen. Move it by hand: {step.description}")
+                return {"app_name": name, "outcome": found}
+            return {"app_name": name, "outcome": "placed"}
 
         if step.kind == "mirror_create_stack":
             if self.mirror is None:
@@ -362,23 +524,21 @@ class HybridExecutor:
             widgets: list[str] = list(step.params.get("widgets") or [])
             added: list[str] = step.result.setdefault("widgets_added", [])
             for w in widgets[len(added):]:
-                if not self.mirror.add_widget(w):
-                    raise RuntimeError(f"Widget '{w}' is unavailable. Check the gallery or plan with --smart-stacks 0.")
-                added.append(w)
-                self.save_run(record)
+                await self._on_screen(self.mirror.add_widget, w, self._tracker(record, step, "widgets_added"))
             return {"slot": step.params.get("slot_name"), "widgets_added": added}
 
         if step.kind == "mirror_rename_folder":
             if self.mirror is None:
                 raise RuntimeError("MirrorTransport not configured for mirror_rename_folder step.")
-            self.mirror.rename_folder((int(step.params["x"]), int(step.params["y"])), str(step.params["name"]))
+            await self._on_screen(self.mirror.rename_folder, (int(step.params["x"]), int(step.params["y"])), str(step.params["name"]))
             return {"renamed_to": step.params["name"]}
 
         if step.kind == "mirror_hide_pages":
             if self.mirror is None:
                 raise RuntimeError("MirrorTransport not configured for mirror_hide_pages step.")
             indices = [int(i) for i in step.params.get("page_indices") or []]
-            self.mirror.hide_pages_in_edit_pages(indices)
+            left = [i for i in indices if i not in step.result.get("hidden_pages", [])]
+            await self._on_screen(self.mirror.hide_pages_in_edit_pages, left, self._tracker(record, step, "hidden_pages"))
             return {"hidden_pages": indices}
 
         if step.kind == "verify":
@@ -390,11 +550,23 @@ class HybridExecutor:
                     raise RuntimeError("Missing verified layout readback.")
                 out["lockdown_verified"] = True
             if step.params.get("uses_mirror") and self.mirror is not None:
-                elems = self.mirror.describe_screen()
+                await self._on_screen(self.mirror.press_home)
+                elems = await self._on_screen(self.mirror.describe_screen)
                 if not elems:
-                    raise RuntimeError("No visible labels after Mirroring. Check your Home Screen.")
+                    raise HumanActionRequired(
+                        PauseReason.SCREEN_MISMATCH, "No labels detected. Show the Home Screen in iPhone Mirroring, then resume.",
+                    )
+                # Long names are cut short on screen, for example "Google Calen...".
+                seen = [t.casefold().rstrip(".\u2026 ") for t, _, _ in elems]
+                page = record.plan.target_layout.pages[0] if record.plan.target_layout.pages else []
+                missing = [
+                    item.display_name for item in page
+                    if not any(t == item.display_name.casefold() or (len(t) > 3 and item.display_name.casefold().startswith(t)) for t in seen)
+                ]
+                if missing:
+                    record.manual_followups.append("Not seen on Page 1, check by hand: " + ", ".join(missing))
                 out["mirror_ocr_elements"] = len(elems)
-                out["mirror_labels_sample"] = [t for t, _, _ in elems[:12]]
+                out["mirror_labels_missing"] = missing
             return out
 
         raise ValueError(f"Unknown step kind: {step.kind}")

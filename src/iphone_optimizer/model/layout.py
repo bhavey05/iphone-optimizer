@@ -188,6 +188,63 @@ def placed_bundle_ids(state: LayoutState) -> set[str]:
     return placed
 
 
+def can_place(bundle_id: str, installed_apps: dict[str, dict[str, Any]]) -> bool:
+    meta = installed_apps.get(bundle_id)
+    return meta is not None and bundle_id not in NEVER_ON_HOME_SCREEN and "hidden" not in (meta.get("SBAppTags") or [])
+
+
+def pin_apps(page: list[GridItem], first_cell: int) -> dict[str, int]:
+    """Fix apps below the cells reserved for widgets. SpringBoard has no known key for a new folder."""
+    return {item.bundle_id: first_cell + i for i, item in enumerate(page) if isinstance(item, AppItem)} if first_cell else {}
+
+
+class LayoutChanges(BaseModel):
+    """Readable difference between the iPhone's current layout and a target layout."""
+
+    moves: list[str] = Field(default_factory=list)
+    to_app_library: list[str] = Field(default_factory=list)
+    removed_folders: list[str] = Field(default_factory=list)
+    unavailable: list[str] = Field(default_factory=list)
+
+    def lines(self) -> list[str]:
+        out = list(self.moves)
+        for label, names in (
+            ("Moves to App Library", self.to_app_library),
+            ("Folders removed", self.removed_folders),
+            ("Skipped, not available on this iPhone", self.unavailable),
+        ):
+            if names:
+                out.append(f"{label} ({len(names)}): {', '.join(names)}")
+        return out or ["No apps change place."]
+
+
+def layout_changes(before: LayoutState, after: LayoutState, unavailable: list[str] | None = None) -> LayoutChanges:
+    def locate(state: LayoutState) -> tuple[dict[str, tuple[str, str]], set[str]]:
+        places: dict[str, tuple[str, str]] = {}
+        folders: set[str] = set()
+        for where, row in [("Dock", state.dock), *((f"Page {i + 1}", page) for i, page in enumerate(state.pages))]:
+            for item in row:
+                if isinstance(item, AppItem):
+                    places[item.bundle_id] = (item.display_name or item.bundle_id, where)
+                elif isinstance(item, FolderItem):
+                    folders.add(item.display_name)
+                    for app in item.all_apps:
+                        places[app.bundle_id] = (app.display_name or app.bundle_id, f"{item.display_name} folder, {where}")
+        return places, folders
+
+    old, old_folders = locate(before)
+    new, new_folders = locate(after)
+    return LayoutChanges(
+        moves=[
+            f"{name}: {old[bid][1] if bid in old else 'App Library'} -> {where}"
+            for bid, (name, where) in new.items() if bid not in old or old[bid][1] != where
+        ],
+        to_app_library=sorted((name for bid, (name, _) in old.items() if bid not in new), key=str.casefold),
+        removed_folders=sorted(old_folders - new_folders, key=str.casefold),
+        unavailable=unavailable or [],
+    )
+
+
 def preserve_widgets(target: LayoutState, before: LayoutState) -> LayoutState:
     """Keep configured widgets on trailing pages instead of dropping them during a bulk write."""
     existing = [item for page in target.pages for item in page if isinstance(item, WidgetItem)]

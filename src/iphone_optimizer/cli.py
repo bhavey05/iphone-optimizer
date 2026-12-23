@@ -58,6 +58,11 @@ def command(fn: Callable) -> Callable:
     def wrapped(*args, **kwargs):
         try:
             return fn(*args, **kwargs)
+        except KeyboardInterrupt as exc:
+            run = HybridExecutor(state_dir=DEFAULT_STATE_DIR).latest_run()
+            if run and run.status == RunStatus.INTERRUPTED:
+                typer.echo(f"Stopped partway. Check the iPhone, then: iphone-opt resume {run.run_id}", err=True)
+            raise typer.Exit(130) from exc
         except (OSError, ValueError, RuntimeError) as exc:
             message = str(exc)
             if isinstance(exc, ValidationError):
@@ -241,6 +246,7 @@ def plan(
     days: int = typer.Option(30, "--days", "-d", min=1, help="Lookback window in days"),
     exclude_dock: list[str] = typer.Option([], "--exclude-dock", help="Bundle IDs to keep out of the Dock"),
     keep_hidden: list[str] = typer.Option([], "--keep-hidden", help="Extra bundle IDs to keep in App Library"),
+    allow: list[str] = typer.Option([], "--allow", help="Bundle IDs to allow on the Home Screen, such as social apps hidden by default"),
     smart_stacks: int = typer.Option(2, "--smart-stacks", min=0, max=2, help="Maximum 2x2 Smart Stacks at top of Page 1"),
     out: Optional[Path] = typer.Option(None, "--out", "-o", help="Write plan JSON to file"),
     as_json: bool = typer.Option(False, "--json", help="Emit JSON output"),
@@ -251,6 +257,7 @@ def plan(
         exclude_from_dock=exclude_dock,
         keep_in_library=keep_hidden,
         smart_stacks=smart_stacks,
+        allow_on_home=allow,
     )
     if out:
         out.write_text(opt_plan.model_dump_json(indent=2))
@@ -287,16 +294,17 @@ def apply(
     mode: ExecutionMode = typer.Option(ExecutionMode.AUTO, "--mode", "-m", help="Transport mode: auto|hybrid|mirror|lockdown"),
     exclude_dock: list[str] = typer.Option([], "--exclude-dock", help="Bundle IDs to keep out of the Dock"),
     keep_hidden: list[str] = typer.Option([], "--keep-hidden", help="Extra bundle IDs to keep in App Library"),
+    allow: list[str] = typer.Option([], "--allow", help="Bundle IDs to allow on the Home Screen, such as social apps hidden by default"),
     smart_stacks: int = typer.Option(2, "--smart-stacks", min=0, max=2, help="Maximum 2x2 Smart Stacks"),
     confirm: bool = typer.Option(False, "--confirm", help="Execute live on device (default is safe dry-run)"),
 ) -> None:
     """Apply an OptimizationPlan using auto-negotiated Hybrid / Mirroring / Lockdown execution."""
     if plan_file:
-        if exclude_dock or keep_hidden or days != 30 or smart_stacks != 2:
+        if exclude_dock or keep_hidden or allow or days != 30 or smart_stacks != 2:
             raise ValueError("Use planning options with `iphone-opt plan`, not with a saved --plan.")
         opt_plan = OptimizationPlan.model_validate_json(plan_file.read_text())
     else:
-        _, opt_plan = build_optimization_plan(days, exclude_dock, keep_hidden, smart_stacks)
+        _, opt_plan = build_optimization_plan(days, exclude_dock, keep_hidden, smart_stacks, allow_on_home=allow)
 
     transport_plan, record = asyncio.run(run_apply(opt_plan, mode=mode, dry_run=not confirm))
     console.print(f"[bold]Transport:[/bold] {transport_plan.selected_mode.value} — {transport_plan.rationale}")
@@ -311,20 +319,18 @@ def apply(
     for st in record.steps:
         table.add_row(st.id, st.kind, st.status.value, st.description)
     console.print(table)
+    if record.changes:
+        typer.echo("Changes on this iPhone:" if confirm else "What would change on this iPhone:")
+        for line in record.changes.lines():
+            typer.echo(f"  {line}")
     _check_run(record)
 
     if transport_plan.preview_only:
         console.print("[yellow]Nothing changed. Run `iphone-opt setup` to connect a device, then preview again.[/yellow]")
     elif not confirm:
         console.print("[yellow]Dry-run only — nothing changed on your iPhone. Re-run with --confirm to execute.[/yellow]")
-    elif record.status.value == "paused_for_human":
-        console.print(
-            Panel(
-                f"{record.pause_guidance}\n\nResume cleanly with:\n[bold]iphone-opt resume {record.run_id}[/bold]",
-                title=f"Paused ({record.pause_reason})",
-                border_style="yellow",
-            )
-        )
+    else:
+        _show_pause(record)
     if record.manual_followups:
         console.print("[bold]Manual follow-ups:[/bold]")
         for item in record.manual_followups:
@@ -337,15 +343,27 @@ def _check_run(record: RunRecord) -> None:
         raise RuntimeError(f"Run {record.run_id} failed: {error}")
 
 
+def _show_pause(record: RunRecord) -> None:
+    if record.status not in (RunStatus.PAUSED_FOR_HUMAN, RunStatus.INTERRUPTED):
+        return
+    step = next((s for s in record.steps if s.status.value in ("paused", "interrupted")), None)
+    text = f"{record.pause_guidance}\n\nResume: iphone-opt resume {record.run_id}"
+    if record.status == RunStatus.PAUSED_FOR_HUMAN and step and step.kind.startswith("mirror_"):
+        text += f"\nSkip this step and finish it by hand: iphone-opt resume {record.run_id} --skip"
+    console.print(Panel(Text(text), title=f"Paused ({record.pause_reason or 'connection lost'})", border_style="yellow"))
+
+
 @command
-def resume(run_id: str = typer.Argument(..., help="Run ID from a paused execution")) -> None:
-    """Resume a paused run from the exact next incomplete checkpointed step."""
-    record = asyncio.run(run_resume(run_id))
+def resume(
+    run_id: str = typer.Argument(..., help="Run ID from a paused or interrupted execution"),
+    skip: bool = typer.Option(False, "--skip", help="Skip the paused Mirroring step and finish it by hand"),
+) -> None:
+    """Resume a run from the next incomplete step. Checks the phone first if a write was interrupted."""
+    record = asyncio.run(run_resume(run_id, skip=skip))
     console.print(f"[bold]Run {record.run_id}:[/bold] {record.status.value}")
     _check_run(record)
-    if record.status.value == "paused_for_human":
-        console.print(f"[yellow]{record.pause_guidance}[/yellow]")
-    elif record.manual_followups:
+    _show_pause(record)
+    if record.status == RunStatus.COMPLETED:
         for item in record.manual_followups:
             typer.echo(item)
 
@@ -359,11 +377,12 @@ def backups() -> None:
         return
     table = Table(title="Saved Backups")
     table.add_column("Backup ID")
-    table.add_column("Mode")
+    table.add_column("Type")
     table.add_column("Lockdown Archive")
     table.add_column("Created")
     for b in items:
-        table.add_row(b["id"], b["mode"], "yes" if b["has_lockdown_archive"] else "no (Mirroring)", b["created_at"])
+        note = b.get("error") or ("saved before a restore" if b.get("reason") == "before_restore" else b["mode"])
+        table.add_row(b["id"], note, "yes" if b["has_lockdown_archive"] else "no (Mirroring)", b["created_at"])
     console.print(table)
 
 
@@ -371,9 +390,9 @@ def backups() -> None:
 def restore(
     backup_id: str = typer.Argument(..., help="Backup ID from `iphone-opt backups`"),
     confirm: bool = typer.Option(False, "--confirm", help="Replace the current Home Screen with the backup"),
-    udid: Optional[str] = typer.Option(None, "--udid", help="Original device ID for legacy JSON backups only"),
+    udid: Optional[str] = typer.Option(None, "--udid", help="Original device ID, only for backups that do not record one"),
 ) -> None:
-    """Preview a saved backup. Use --confirm to restore it on the original iPhone."""
+    """Preview a saved backup. --confirm saves the current layout, then restores the backup on the original iPhone."""
     res = asyncio.run(run_restore(backup_id, confirm=confirm, udid=udid))
     typer.echo(json.dumps(res, indent=2))
 

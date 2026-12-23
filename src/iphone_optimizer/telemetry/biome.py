@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import re
 import statistics
 import struct
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable
 
@@ -80,6 +83,36 @@ BUNDLE_FRIENDLY_NAMES: dict[str, str] = {
     "com.americanexpress.amex": "Amex",
     "com.spotify.client": "Spotify",
     "com.atebits.Tweetie2": "X",
+    "com.apple.Passbook": "Wallet",
+    "com.apple.DocumentsApp": "Files",
+    "com.apple.Bridge": "Watch",
+    "com.apple.tv": "TV",
+    "com.apple.MobileStore": "iTunes Store",
+    "com.apple.MobileAddressBook": "Contacts",
+    "com.apple.iBooks": "Books",
+    "com.apple.VoiceMemos": "Voice Memos",
+    "com.apple.facetime": "FaceTime",
+    "com.zhiliaoapp.musically": "TikTok",
+    "com.toyopagroup.picaboo": "Snapchat",
+    "com.burbn.barcelona": "Threads",
+    "com.squareup.cash": "Cash App",
+    "com.teslamotors.TeslaApp": "Tesla",
+    "com.linkedin.LinkedIn": "LinkedIn",
+    "com.google.GoogleMobile": "Google",
+    "com.google.ios.youtubemusic": "YouTube Music",
+    "com.hammerandchisel.discord": "Discord",
+    "ph.telegra.Telegraph": "Telegram",
+    "org.whispersystems.signal": "Signal",
+    "com.microsoft.Office.Outlook": "Outlook",
+    "com.microsoft.skype.teams": "Teams",
+    "us.zoom.videomeetings": "Zoom",
+    "com.airbnb.app": "Airbnb",
+    "com.waze.iphone": "Waze",
+    "com.zimride.instant": "Lyft",
+    "com.yourcompany.PPClient": "PayPal",
+    "com.duolingo.DuolingoMobile": "Duolingo",
+    "com.strava.stravaride": "Strava",
+    "notion.id": "Notion",
 }
 
 
@@ -112,6 +145,7 @@ SURFACE_FRICTION_COST: dict[LaunchSurface, float] = {
 }
 
 
+@lru_cache(maxsize=256)
 def classify_launch_reason(reason: str) -> LaunchSurface:
     r = (reason or "").lower()
     if "applibrarysearch" in r or "app-library-search" in r:
@@ -137,7 +171,8 @@ def classify_launch_reason(reason: str) -> LaunchSurface:
     return LaunchSurface.OTHER
 
 
-class AppInFocusEvent(BaseModel):
+@dataclass(slots=True)
+class AppInFocusEvent:
     timestamp: datetime
     bundle_id: str
     starting: bool
@@ -217,7 +252,10 @@ def friendly_name(bundle_id: str) -> str:
     tail = parts[-1]
     if tail.lower() in {"ios", "app", "iphone", "mobile", "client"} and len(parts) >= 2:
         tail = parts[-2]
-    return tail.replace("-", " ").replace("_", " ").strip().title()
+    words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", tail.replace("-", " ").replace("_", " ")).split()
+    if len(words) > 1 and words[-1] == "App":
+        words.pop()
+    return " ".join(w[:1].upper() + w[1:] for w in words) or bundle_id
 
 
 def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
@@ -237,15 +275,19 @@ def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
     raise ValueError("Truncated varint")
 
 
-def _decode_app_infocus_protobuf(payload: bytes) -> tuple[float, bytes, bool, bytes]:
-    """Keep strings as bytes until the record is known to be inside the requested window."""
+def _decode_app_infocus_protobuf(payload: bytes, min_ts: float = 0.0) -> tuple[float, bytes, bool, bytes]:
+    """Keep strings as bytes, and stop early once the event time falls before the requested window."""
     pos = 0
     n = len(payload)
     timestamp = 0.0
     bundle = reason = b""
     starting = False
     while pos < n:
-        tag, pos = _read_varint(payload, pos)
+        tag = payload[pos]
+        if tag < 128:
+            pos += 1
+        else:
+            tag, pos = _read_varint(payload, pos)
         field_num = tag >> 3
         wire_type = tag & 0x7
         if wire_type == 0:
@@ -257,9 +299,15 @@ def _decode_app_infocus_protobuf(payload: bytes) -> tuple[float, bytes, bool, by
                 break
             if field_num == 4:
                 (timestamp,) = struct.unpack_from("<d", payload, pos)
+                if 1e7 < timestamp < min_ts:
+                    break
             pos += 8
         elif wire_type == 2:
-            length, pos = _read_varint(payload, pos)
+            length = payload[pos] if pos < n else 128
+            if length < 128:
+                pos += 1
+            else:
+                length, pos = _read_varint(payload, pos)
             if pos + length > n:
                 break
             if field_num == 1 or (field_num == 14 and not reason):
@@ -298,7 +346,7 @@ def parse_segb_v2_file(path: Path, *, since: datetime | None = None) -> list[App
         if state != 1 or end_off <= start:
             continue
         try:
-            abs_ts, bundle, starting, raw_reason = _decode_app_infocus_protobuf(data[32 + start : 32 + end_off])
+            abs_ts, bundle, starting, raw_reason = _decode_app_infocus_protobuf(data[32 + start : 32 + end_off], min_ts)
         except ValueError:
             continue
         ts = abs_ts if abs_ts > 1e7 else rec_ts

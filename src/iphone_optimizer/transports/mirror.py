@@ -7,11 +7,11 @@ import os
 import re
 import shutil
 import subprocess
-import time
+from contextlib import contextmanager
 from enum import Enum
 from pathlib import Path
-from threading import Timer
-from typing import Any
+from threading import Event, Timer
+from typing import Any, Callable, Iterator
 
 from pydantic import BaseModel
 
@@ -28,6 +28,8 @@ WIDGET_SLOT_TOP_RIGHT = (234, 178)
 
 GRID_COL_X = (55, 126, 198, 269)
 GRID_ROW_Y = (145, 222, 295, 370, 448, 525)
+EDIT_PAGES_COL_X = (66, 163, 260)  # Checkmarks under the 3-per-row page thumbnails
+EDIT_PAGES_ROW_Y = (318, 535)
 DOCK_Y = 662
 
 
@@ -36,6 +38,17 @@ class PauseReason(str, Enum):
     WINDOW_NOT_FRONTMOST = "window_not_frontmost"
     CONNECTION_INTERRUPTED = "connection_interrupted"
     MIRROIR_UNAVAILABLE = "mirroir_unavailable"
+    SCREEN_MISMATCH = "screen_mismatch"
+    CHECK_PLACEMENT = "check_placement"
+
+
+# Called with (item, finished) around the one gesture that changes the Home Screen,
+# so a checkpoint can tell "not started", "unknown" and "done" apart.
+OnChange = Callable[[Any, bool], None]
+
+
+def _ignore_change(item: Any, finished: bool) -> None:
+    pass
 
 
 class HumanActionRequired(RuntimeError):
@@ -64,6 +77,7 @@ class MirrorTransport:
         self.activate_window = activate_window
         self._proc: subprocess.Popen[str] | None = None
         self._msg_id = 0
+        self._cancelled = Event()
 
     @classmethod
     def check_health(cls, binary: str | None = None) -> MirrorHealth:
@@ -131,6 +145,14 @@ class MirrorTransport:
                     pass
             self._proc = None
 
+    def cancel(self) -> None:
+        """Stop before the next gesture. Safe to call from another thread."""
+        self._cancelled.set()
+
+    def _sleep(self, seconds: float) -> None:
+        if self._cancelled.wait(seconds):
+            raise RuntimeError("Mirroring was cancelled.")
+
     def __enter__(self) -> "MirrorTransport":
         self.start()
         return self
@@ -162,8 +184,11 @@ class MirrorTransport:
                         PauseReason.MIRROIR_UNAVAILABLE,
                         "mirroir-mcp stopped or timed out. Check the Home Screen before resuming.",
                     )
-                msg = json.loads(line)
-                if msg.get("id") == req_id:
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue  # A log line on stdout is not a reply.
+                if isinstance(msg, dict) and msg.get("id") == req_id:
                     if "error" in msg:
                         raise RuntimeError(f"mirroir-mcp {method} failed: {msg['error']}")
                     return msg
@@ -178,7 +203,7 @@ class MirrorTransport:
                 check=False,
                 timeout=5,
             )
-            time.sleep(0.25)
+            self._sleep(0.25)
 
     def _check_for_pause_error(self, text: str) -> None:
         low = text.lower()
@@ -202,6 +227,10 @@ class MirrorTransport:
             )
 
     def call_tool(self, name: str, arguments: dict[str, Any] | None = None) -> str:
+        self._sleep(0)
+        return self._call(name, arguments)
+
+    def _call(self, name: str, arguments: dict[str, Any] | None = None) -> str:
         self.start()
         resp = self._rpc("tools/call", {"name": name, "arguments": arguments or {}})
         result = resp.get("result") or {}
@@ -227,28 +256,46 @@ class MirrorTransport:
     def press_home(self, wait: float = 0.8) -> None:
         self.focus_mirror()
         self.call_tool("press_home", {})
-        time.sleep(wait)
+        self._sleep(wait)
 
     def _label_point(self, text: str) -> tuple[int, int]:
         for label, x, y in self.describe_screen():
             if text.casefold() == label.casefold():
                 return x, y
-        raise RuntimeError(f"Could not find '{text}' in iPhone Mirroring. Check the screen and language.")
+        raise HumanActionRequired(
+            PauseReason.SCREEN_MISMATCH,
+            f"Could not find '{text}' in iPhone Mirroring. Return to the Home Screen, check that iOS is in English, then resume.",
+        )
 
     def tap(self, x: int, y: int, wait: float = 0.6) -> None:
         self.focus_mirror()
         self.call_tool("tap", {"x": x, "y": y})
-        time.sleep(wait)
+        self._sleep(wait)
 
     def long_press(self, x: int, y: int, duration_ms: int = 1100, wait: float = 0.6) -> None:
         self.focus_mirror()
         self.call_tool("long_press", {"x": x, "y": y, "duration_ms": duration_ms})
-        time.sleep(wait)
+        self._sleep(wait)
 
     def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 200, wait: float = 0.8) -> None:
         self.focus_mirror()
         self.call_tool("swipe", {"from_x": x1, "from_y": y1, "to_x": x2, "to_y": y2, "duration_ms": duration_ms})
-        time.sleep(wait)
+        self._sleep(wait)
+
+    @contextmanager
+    def _touch(self, x: int, y: int) -> Iterator[None]:
+        """Hold a finger down for the block. Always lift it, even if a move fails."""
+        try:
+            self.call_tool("touch", {"action": "begin", "x": x, "y": y})
+            yield
+            self.call_tool("touch", {"action": "end"})
+        except BaseException:
+            if self._proc is not None and self._proc.poll() is None:
+                try:
+                    self._call("touch", {"action": "end"})
+                except Exception:
+                    pass
+            raise
 
     def drag_touch(
         self,
@@ -261,12 +308,11 @@ class MirrorTransport:
         hold_after: float = 0.5,
     ) -> None:
         self.focus_mirror()
-        self.call_tool("touch", {"action": "begin", "x": x1, "y": y1})
-        time.sleep(hold_before)
-        self.call_tool("touch", {"action": "move", "x": x2, "y": y2, "duration_ms": move_ms})
-        time.sleep(hold_after)
-        self.call_tool("touch", {"action": "end"})
-        time.sleep(0.5)
+        with self._touch(x1, y1):
+            self._sleep(hold_before)
+            self.call_tool("touch", {"action": "move", "x": x2, "y": y2, "duration_ms": move_ms})
+            self._sleep(hold_after)
+        self._sleep(0.5)
 
     def enter_jiggle_mode(self) -> None:
         self.long_press(*SAFE_EMPTY_STRIP, duration_ms=1100, wait=0.7)
@@ -274,7 +320,7 @@ class MirrorTransport:
     def exit_jiggle_mode(self) -> None:
         self.tap(*DONE_BUTTON_PT, wait=0.8)
 
-    def add_widget(self, query: str) -> bool:
+    def add_widget(self, query: str, on_change: OnChange = _ignore_change) -> None:
         """Open Widget Gallery from jiggle mode, search for widget, and add its default small widget."""
         self.enter_jiggle_mode()
         self.tap(*EDIT_BUTTON_PT, wait=0.7)
@@ -283,16 +329,21 @@ class MirrorTransport:
         # Tap Widget Gallery search bar
         self.tap(*self._label_point("Search Widgets"), wait=0.6)
         self.call_tool("type_text", {"text": query, "clear": True})
-        time.sleep(0.9)
+        self._sleep(0.9)
         elems = self.describe_screen()
         hit = next(((x, y) for lbl, x, y in elems if query.casefold() == lbl.casefold() and y > 170), None)
         if not hit:
             self.press_home()
-            return False
+            raise HumanActionRequired(
+                PauseReason.SCREEN_MISMATCH,
+                f"Widget '{query}' is not in the gallery. Resume to try again, or skip this step and add it by hand.",
+            )
         self.tap(*hit, wait=0.9)
-        self.tap(*self._label_point("Add Widget"), wait=0.9)
+        add = self._label_point("Add Widget")
+        on_change(query, False)
+        self.tap(*add, wait=0.9)
+        on_change(query, True)
         self.exit_jiggle_mode()
-        return True
 
     def stack_widget_onto(self, from_pt: tuple[int, int], target_pt: tuple[int, int]) -> None:
         self.enter_jiggle_mode()
@@ -305,57 +356,77 @@ class MirrorTransport:
         self.tap(*FOLDER_TITLE_PT, wait=0.6)
         self.focus_mirror()
         self.call_tool("type_text", {"text": new_name, "clear": True})
-        time.sleep(0.4)
+        self._sleep(0.4)
         self.call_tool("press_key", {"key": "return"})
-        time.sleep(0.4)
+        self._sleep(0.4)
         self.tap(*SAFE_EMPTY_STRIP, wait=0.6)
         self.exit_jiggle_mode()
 
-    def hide_pages_in_edit_pages(self, page_indices_to_hide: list[int]) -> None:
+    def hide_pages_in_edit_pages(self, page_indices_to_hide: list[int], on_change: OnChange = _ignore_change) -> None:
         """Uncheck 0-based page indices in iOS Edit Pages (grid of 3-per-row page thumbnails)."""
         if not page_indices_to_hide:
             return
+        points = {}
+        for idx in page_indices_to_hide:
+            row, col = divmod(idx, 3)
+            if row >= len(EDIT_PAGES_ROW_Y):
+                raise HumanActionRequired(
+                    PauseReason.SCREEN_MISMATCH,
+                    f"Page {idx + 1} is off screen in Edit Pages. Hide it by hand, then skip this step.",
+                )
+            points[idx] = (EDIT_PAGES_COL_X[col], EDIT_PAGES_ROW_Y[row])
         self.enter_jiggle_mode()
         self.tap(*PAGE_DOTS_PT, wait=0.9)
-        # Standard 3-col Edit Pages checkmark coordinates on 326x720 Mirroring canvas
-        col_x = (66, 163, 260)
-        row_y = (318, 535)
-        for idx in page_indices_to_hide:
-            r, c = divmod(idx, 3)
-            if r < len(row_y):
-                self.tap(col_x[c], row_y[r], wait=0.5)
+        for idx, point in points.items():
+            # The checkmark is a toggle, so a repeated tap would show the page again.
+            on_change(idx, False)
+            self.tap(*point, wait=0.5)
+            on_change(idx, True)
         self.tap(*DONE_BUTTON_PT, wait=0.8)
         self.exit_jiggle_mode()
 
-    def pull_app_from_app_library(self, app_name: str, target_pt: tuple[int, int]) -> bool:
-        """Swipe to App Library, locate app via search/list OCR, hold 0.6s, drag left to Home Screen."""
+    def pull_app_from_app_library(
+        self, app_name: str, target_pt: tuple[int, int], on_change: OnChange = _ignore_change,
+    ) -> str:
+        """Drag an app from App Library to Page 1. Returns placed, present (already there) or elsewhere (not moved)."""
         self.press_home()
+        # iOS allows duplicate icons, so never pull an app that is already visible.
+        for label, x, y in self.describe_screen():
+            if label.casefold() == app_name.casefold():
+                near = abs(x - target_pt[0]) <= 36 and -20 <= y - target_pt[1] <= 60
+                return "present" if near else "elsewhere"
         # The drag returns to the page next to App Library. Stop rather than
         # placing Page 1 icons on another page or typing into an unrelated app.
         self.swipe(300, 255, 20, 255, duration_ms=100, wait=1.0)
         search = next(((x, y) for label, x, y in self.describe_screen()
                        if label.casefold() == "app library" and y < 170), None)
         if not search:
-            raise RuntimeError("Expected App Library next to Page 1. Use one visible page in English or use Lockdown.")
+            raise HumanActionRequired(
+                PauseReason.SCREEN_MISMATCH,
+                "Expected App Library next to Page 1. Hide the other Home Screen pages and use iOS in English, then resume.",
+            )
         self.tap(*search, wait=0.6)
         self.focus_mirror()
         self.call_tool("type_text", {"text": app_name, "clear": True})
-        time.sleep(0.8)
+        self._sleep(0.8)
         elems = self.describe_screen()
         hit = next(((x, y) for lbl, x, y in elems if app_name.casefold() == lbl.casefold() and 150 <= y <= 400), None)
         if not hit:
             self.press_home()
-            return False
+            raise HumanActionRequired(
+                PauseReason.SCREEN_MISMATCH,
+                f"Could not find '{app_name}' in App Library. Resume to try again, or skip this step and place it by hand.",
+            )
         # Drag from icon column (~x=55) at the matched row y out onto the Home Screen
-        ix, iy = 55, hit[1]
         self.focus_mirror()
-        self.call_tool("touch", {"action": "begin", "x": ix, "y": iy})
-        time.sleep(0.6)
-        self.call_tool("touch", {"action": "move", "x": 20, "y": 300, "duration_ms": 350})
-        time.sleep(0.9)
-        self.call_tool("touch", {"action": "move", "x": target_pt[0], "y": target_pt[1], "duration_ms": 350})
-        time.sleep(0.45)
-        self.call_tool("touch", {"action": "end"})
-        time.sleep(0.6)
+        on_change(app_name, False)
+        with self._touch(55, hit[1]):
+            self._sleep(0.6)
+            self.call_tool("touch", {"action": "move", "x": 20, "y": 300, "duration_ms": 350})
+            self._sleep(0.9)
+            self.call_tool("touch", {"action": "move", "x": target_pt[0], "y": target_pt[1], "duration_ms": 350})
+            self._sleep(0.45)
+        on_change(app_name, True)
+        self._sleep(0.6)
         self.exit_jiggle_mode()
-        return True
+        return "placed"
