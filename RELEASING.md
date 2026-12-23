@@ -38,13 +38,13 @@ uv run --isolated --no-project --with dist/*.whl python -I scripts/check_wheel.p
 (cd dist && shasum -a 256 *.whl *.tar.gz > SHA256SUMS && shasum -a 256 -c SHA256SUMS)
 ```
 
-The smoke check uses a temporary home directory and the installed wheel, not the checkout. It runs the CLI demo and starts the MCP server over stdio. No real phone or permissions are needed. GitHub Actions repeats the checks on macOS with Python 3.11 and 3.14 and builds the Mac app separately. A `vX.Y.Z` tag must match the wheel version. CI uploads the Python distributions, not a public release or a local DMG.
+The smoke check uses a temporary home directory and the installed wheel, not the checkout. It runs the CLI demo and starts the MCP server over stdio. No real phone or permissions are needed. GitHub Actions repeats the checks on Linux with Python 3.11 and on macOS with Python 3.14, and builds the Mac app separately. A `vX.Y.Z` tag must match the wheel version. CI uploads the Python distributions, not a public release or a local DMG.
 
 ## Device acceptance
 
 Before public distribution, use an authorized test iPhone with a separate backup. Record macOS, iOS, screen size, and driver versions. Do not use a primary phone for the first live test.
 
-For the Mac app, launch from Applications, check the sample before granting permissions, and test analysis after granting Full Disk Access. Review a custom plan, disconnect the phone before confirmation to check the error path, and test Apply and Restore separately with approval. Verify Dock, pages, folders, widgets, and App Library before and after. Record any differences before shipping. For the CLI:
+For the Mac app, launch from Applications, check the sample before granting permissions, and test analysis after granting Full Disk Access. Review a custom plan, disconnect the phone before confirmation to check the error path, and test Apply and Restore separately with approval. Verify Dock, pages, folders, widgets, and App Library before and after. Check that no folder moved into the rows reserved for widgets: the readback cannot detect that. Unplug the phone during a test write and confirm the app reports whether the layout changed. Record any differences before shipping. For the CLI:
 
 1. Install with `uv tool install dist/*.whl`. Try `iphone-opt demo`, then `iphone-opt setup` with and without Full Disk Access. Confirm setup offers a plan even without a transport.
 2. Check the selected stream and known apps with `iphone-opt analyze`. Save and inspect `iphone-opt plan --out layout.json`. Check the Dock, folders, widget suggestions, and excluded apps.
@@ -56,6 +56,6 @@ For the Mac app, launch from Applications, check the sample before granting perm
 
 After CI, notarization and device acceptance pass, publish the exact reviewed commit with a matching `vX.Y.Z` tag. Attach the Python distributions, `SHA256SUMS`, the **non-local** DMG, its `.sha256` file, and the upstream source ZIP to the same GitHub release. Do not wildcard all of `dist/macos/`. Include the tested device matrix and known limitations. Keep previous releases available for rollback.
 
-For GitHub Pages, enable **Settings > Pages > GitHub Actions** once. Dispatch **Publish landing page** on `main` with `download=false` for the demo and a link to Releases. With `download=true`, the workflow downloads the matching public Mac release and requires a stapled ticket and Gatekeeper acceptance before enabling the direct download. The site makes no runtime GitHub API requests.
+For GitHub Pages, enable **Settings > Pages > GitHub Actions** once. Dispatch **Publish landing page** on `main` with `download=false` for the demo and a link to the command-line version. With `download=true`, the workflow downloads the matching public Mac release and requires a stapled ticket and Gatekeeper acceptance before enabling the direct download. The site makes no runtime GitHub API requests.
 
 Users can verify `shasum -a 256 -c SHA256SUMS` in the download directory, then run `uv tool install ./iphone_optimizer-X.Y.Z-py3-none-any.whl`. For the optional driver, use `uv tool install "iphone-optimizer[lockdown] @ file:///absolute/path/to/iphone_optimizer-X.Y.Z-py3-none-any.whl"`. Restart the MCP client after updating. For rollback, reinstall the previous wheel with `uv tool install --reinstall <previous-wheel>`; changing package versions does not restore phone layouts.

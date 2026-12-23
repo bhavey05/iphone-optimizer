@@ -11,8 +11,8 @@ For **Apple silicon and macOS 15 or newer**. Check [GitHub Releases](https://git
 1. Open the DMG and drag **iPhone Optimizer** to Applications. The app includes the Python engine and device driver. No Terminal, account with us or subscription is needed.
 2. Explore the fictional sample, or click **Plan my Home Screen**. On your Mac and iPhone, enable **Screen Time > Share Across Devices** with the same Apple Account.
 3. Grant **Full Disk Access** to **iPhone Optimizer** in System Settings, then quit and reopen it. This broad permission is needed to read synced app launch history. Revoke it at any time.
-4. Preview your layout and customize your Dock exclusions, App Library choices and widget space. Stop here to follow the plan manually.
-5. To apply, connect a single trusted iPhone by USB or Finder Wi-Fi sync. Check the device name and identifier before confirming. **This replaces the Dock and Home Screen pages.** Add suggested widgets by hand. Use **Backups** to restore on the original iPhone.
+4. Preview your layout and customize your Dock exclusions, App Library choices and widget space. Social apps stay in App Library unless you choose **Allow on Home**. Your choices are saved on this Mac. Stop here to follow the plan manually.
+5. To apply, connect a single trusted iPhone by USB or Finder Wi-Fi sync. The review shows Page 1 now and after, and lists every app that moves. Check the device name and identifier before confirming. **This replaces the Dock and Home Screen pages.** Add suggested widgets by hand. Use **Backups** to restore on the original iPhone. A restore saves the layout it replaces first.
 
 Live changes are experimental. Keep an independent backup first. The native app uses the paired transport for recoverable edits, not Mirroring. The additional Mirroring modes below are for the CLI and MCP only.
 
@@ -20,11 +20,13 @@ For local builds, see [Mac build and release](RELEASING.md#mac-build-and-release
 
 ## Try the CLI
 
-From this checkout with [uv](https://docs.astral.sh/uv/):
+With [uv](https://docs.astral.sh/uv/), and nothing else to install:
 
 ```bash
-uv run --isolated --locked iphone-opt demo
+uvx --from git+https://github.com/bhavey05/iphone-optimizer iphone-opt demo
 ```
+
+From a checkout, use `uv run --isolated --locked iphone-opt demo`.
 
 The demo uses fictional data. It needs no permissions, makes no device calls, and cannot be applied. To install both `iphone-opt` and `iphone-opt-mcp` from the checkout:
 
@@ -103,7 +105,7 @@ From each live `App.InFocus` record (`state == 1`), `iphone-optimizer` uses thes
    - Apps you repeatedly swipe to App Library or type into Search to open bubble straight to the Dock and Page 1.
 2. **Core Loop Dock Selection (4 slots):** Combines manual opens, high-friction opens, and **co-usage transitions** (app pairs switched within 45 seconds, e.g., `Messages <-> Gmail <-> Slack <-> Chrome`).
 3. **Glance / Smart Stack Widget Candidates:** Apps with high open frequency, median session duration `<= 15s`, and `>= 50%` of opens under 15 seconds (e.g., Weather, Clock/Timer, WHOOP, Calendar, Gmail) are prime widget candidates so you can glance without launching.
-4. **Intentional-Friction Exclusions:** High-dwell apps (e.g., Reddit, Hinge, Instagram, TikTok, X) stay in the App Library by default so you don't accidentally put distractions on Page 1.
+4. **Intentional-Friction Exclusions:** High-dwell apps (e.g., Reddit, Hinge, Instagram, TikTok, X) stay in the App Library by default so you don't accidentally put distractions on Page 1. Use `--allow <bundle-id>` to include one.
 5. **Focus Mode Skew Hints:** Compares normalized weekday vs. weekend launch rates to surface Work Focus vs. Weekend Focus page candidates.
 6. **Before/After Drift Audit (`iphone-opt audit`):** Splits your Biome history into baseline vs. recent windows to verify your real-world drop in App Library/Search launches after changing your layout.
 
@@ -146,8 +148,9 @@ iphone-opt apply --plan layout.json
 # 4. Only after reviewing the plan, target device and selected transport:
 iphone-opt apply --plan layout.json --confirm
 
-# 5. If paused by Touch ID or window focus, inspect the screen before resuming.
+# 5. If paused or interrupted, inspect the screen before resuming.
 iphone-opt resume <run-id>
+iphone-opt resume <run-id> --skip   # finish the paused Mirroring step by hand
 
 # 6. List backups, preview a restore, or measure drift after a week.
 iphone-opt backups
@@ -178,18 +181,18 @@ iphone-opt setup --client generic         # Zed, Cline, Goose, or any stdio MCP 
 | :--- | :--- |
 | `doctor` | Checks Biome readability, Wi-Fi/USB Lockdown devices, `mirroir-mcp` health, and auto-selected mode. |
 | `analyze_usage` | Returns launch surfaces, top friction apps, `<15s` glance widget candidates, co-usage transitions, and Focus skew. |
-| `generate_plan` | Produces a full `OptimizationPlan` with ASCII preview and estimated monthly/daily swipe reduction. |
-| `apply_plan` | Runs dry-run by default (`confirm=false`); executes live with backup + checkpoints when `confirm=true`. |
-| `resume_run` | Resumes a checkpointed run after Touch ID or window-focus pause without repeating completed steps. |
+| `generate_plan` | Saves an `OptimizationPlan` and returns its `plan_id`, ASCII preview and estimated savings. |
+| `apply_plan` | Previews a `plan_id` on the phone and returns a new one. `confirm=true` applies exactly that preview, on the same phone and transport. |
+| `resume_run` | Resumes a paused or interrupted run without repeating completed steps. `skip_step=true` skips a Mirroring step you finish by hand. |
 | `list_backups` | Lists saved pre-apply backups under `~/.iphone-optimizer/backups/`. |
-| `restore_backup` | Previews by default; `confirm=true` restores a Lockdown archive on its original iPhone. |
+| `restore_backup` | Previews by default; `confirm=true` saves the current layout, then restores a Lockdown archive on its original iPhone. |
 | `audit_drift` | Compares recent `N` days against your earlier baseline window in Biome. |
 
 ---
 
 ## Live editing and recovery
 
-Only `apply --confirm` starts a live run. `apply` alone checks transports and previews steps without creating a resumable checkpoint. If no transport is available, `auto` shows an offline Mirroring preview. Preview again after connecting. A saved plan fixes the layout, not the transport: specify the same `--mode` for preview and execution. Keep only the intended phone connected. Check `doctor` and `analyze` if several devices sync Screen Time; the richest matching stream is selected heuristically.
+Only `apply --confirm` starts a live run. `apply` alone previews the steps without creating a resumable checkpoint. With a paired phone it also reads the current layout, lists what would move, and skips apps that are no longer installed. If no transport is available, `auto` shows an offline Mirroring preview. Preview again after connecting. A saved plan fixes the layout, not the transport: specify the same `--mode` for preview and execution. Keep only the intended phone connected. If it is attached by USB and Wi-Fi, USB is used. Check `doctor` and `analyze` if several devices sync Screen Time; the richest matching stream is selected heuristically.
 
 | Mode | Setup | What to expect |
 | --- | --- | --- |
@@ -198,9 +201,11 @@ Only `apply --confirm` starts a live run. `apply` alone checks transports and pr
 | `hybrid` | Both transports on the same phone. | Lockdown writes the layout, then Mirroring adds suggested widgets. Drag widgets together manually to finish stacks. |
 | `auto` | Default; checks available transports. | Uses Lockdown alone if no Mirroring steps are needed. Otherwise prefers hybrid, then Mirroring, then Lockdown. |
 
-These interfaces depend on iOS and macOS versions. Keep an independent backup before live edits. Check the phone after any interrupted step; only **paused** runs can resume. If a run fails, inspect the phone and backup before starting another run.
+These interfaces depend on iOS and macOS versions. Keep an independent backup before live edits. Check the phone after any interrupted step. **Paused** and **interrupted** runs can resume: after a lost connection, `resume` reads the phone first and does not write again if the layout is already there. A Mirroring gesture that stopped partway is never repeated; you are asked to check it instead. Only one live change can run at a time. If a run fails, inspect the phone and backup before starting another run.
 
-Lockdown and hybrid runs save a typed icon archive in `~/.iphone-optimizer/backups/<run-id>/`. Preview it with `iphone-opt restore <backup-id>`. **`iphone-opt restore <backup-id> --confirm` replaces the current layout** on the original iPhone. Older JSON backups also require `--udid` from `iphone-opt doctor --json` and may lack exact widget data. Mirroring-only backups contain a plan and visible labels, not a full layout. Undo those moves manually.
+A folder may move into the rows reserved for widgets, and the readback cannot detect that. Check for it after applying.
+
+Lockdown and hybrid runs save a typed icon archive in `~/.iphone-optimizer/backups/<run-id>/`. Preview it with `iphone-opt restore <backup-id>`. **`iphone-opt restore <backup-id> --confirm` replaces the current layout** on the original iPhone. The current layout is saved as a new backup first. Backups that do not record a device, including older JSON ones, also require `--udid` from `iphone-opt doctor --json`. JSON backups may lack exact widget data. Mirroring-only backups contain a plan and visible labels, not a full layout. Undo those moves manually.
 
 ---
 

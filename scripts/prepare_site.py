@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import html
 import json
+import re
 import shutil
 import subprocess
 import tempfile
@@ -51,10 +52,11 @@ def stage(local: bool) -> None:
     content = page.read_text()
     status = f"{size / 1024**2:.0f} MB" + (" &middot; Local test build, not notarized" if local else f" &middot; v{VERSION}")
     content = content.replace(
-        f'data-download href="{PROJECT["urls"]["Repository"]}/releases"',
+        f'data-download href="{PROJECT["urls"]["Repository"]}#try-the-cli"',
         f'data-download download href="{html.escape(url, quote=True)}"',
-    ).replace("View Mac releases", "Download for Mac").replace("Coming soon", status)
-    if "data-download download" not in content:
+    ).replace('#github"/></svg><span>Try it in Terminal', '#apple"/></svg><span>Download for Mac').replace("Mac app coming soon", status)
+    content = re.sub(r"<span data-prerelease>.*?</span>", "", content)
+    if "data-download download" not in content or "Download for Mac" not in content or status not in content:
         raise ValueError("Missing download link")
     page.write_text(content)
     print(f"Website ready: {destination}")

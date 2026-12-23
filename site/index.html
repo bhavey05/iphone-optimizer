@@ -30,10 +30,10 @@
         <h1>Your apps,<br>in the <em>right <br>place.</em></h1>
         <p class="lead">Turn your Screen Time history into an iPhone Home Screen that fits your routine. Preview every change from your Mac.</p>
         <div class="actions">
-          <a class="primary" data-download href="https://github.com/bhavey05/iphone-optimizer/releases"><svg aria-hidden="true"><use href="#apple"/></svg><span>View Mac releases</span></a>
+          <a class="primary" data-download href="https://github.com/bhavey05/iphone-optimizer#try-the-cli"><svg aria-hidden="true"><use href="#github"/></svg><span>Try it in Terminal</span></a>
           <button id="try" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M10 7.5 17 12l-7 4.5Z"/></svg>Try the demo</button>
         </div>
-        <p class="requirements">macOS 15+ &nbsp;&middot;&nbsp; Apple silicon &nbsp;&middot;&nbsp; <span data-status>Coming soon</span></p>
+        <p class="requirements">macOS 15+ &nbsp;&middot;&nbsp; Apple silicon &nbsp;&middot;&nbsp; <span data-status>Mac app coming soon</span></p>
       </div>
 
       <div class="playground" id="demo" role="group" aria-label="Interactive example with fictional data">
@@ -88,8 +88,8 @@
         <details open><summary>Why Full Disk Access?</summary><p>macOS protects Screen Time files behind this broad permission. The app reads the synced App.InFocus stream for analysis. Try the sample without granting access, and revoke access in System Settings whenever you like.</p></details>
         <details><summary>Do I need a cable?</summary><p>Not to make a plan. To apply one from the Mac, use a trusted USB connection or Finder Wi-Fi sync. Pairing for the first time may require USB. Use the same Apple Account on both devices.</p></details>
         <details><summary>Will it delete apps?</summary><p>No. Applying replaces your Dock and pages. Apps not placed on the Home Screen remain in App Library. Existing widgets move to trailing pages. Add and stack any suggested widgets manually.</p></details>
-        <details><summary>Can I undo a layout change?</summary><p>Before applying, the Mac app stores an icon archive under <code>~/.iphone-optimizer/</code>. Open Backups, connect the original iPhone, and confirm Restore. Keep your own backup too: live editing is experimental and can vary across iOS versions.</p></details>
-        <details><summary>How do I install it?</summary><p>On a Mac with Apple silicon and macOS 15 or later, open the released disk image and drag iPhone Optimizer to Applications. No Terminal, Python, or subscription required. The iPhone itself doesn&rsquo;t need an app.</p></details>
+        <details><summary>Can I undo a layout change?</summary><p>Before applying, the Mac app stores an icon archive under <code>~/.iphone-optimizer/</code>. Open Backups, connect the original iPhone, and confirm Restore. The layout you replace is saved too. Keep your own backup too: live editing is experimental and can vary across iOS versions.</p></details>
+        <details><summary>How do I install it?</summary><p>On a Mac with Apple silicon and macOS 15 or later, open the disk image and drag iPhone Optimizer to Applications. The iPhone itself doesn&rsquo;t need an app.<span data-prerelease> The Mac app isn&rsquo;t released yet. Until then, <a href="https://github.com/bhavey05/iphone-optimizer#try-the-cli">run the command-line version</a>.</span></p></details>
       </div>
     </section>
   </main>

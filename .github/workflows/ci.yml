@@ -11,12 +11,16 @@ permissions:
   contents: read
 
 jobs:
-  macos:
-    runs-on: macos-latest
+  python:
+    # The code under test is portable. One Linux job avoids waiting for a second Mac runner.
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
+      fail-fast: false
       matrix:
-        python: ["3.11", "3.14"]
+        include:
+          - {python: "3.11", os: ubuntu-latest}
+          - {python: "3.14", os: macos-latest}
     steps:
       - uses: actions/checkout@v4
         with:
