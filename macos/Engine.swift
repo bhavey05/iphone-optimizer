@@ -4,6 +4,7 @@ struct Icon: Decodable {
     let displayName: String
     let bundleId: String?
     let pages: [[Icon]]?
+    let kind, size: String?
 }
 
 struct LayoutPlan: Decodable {
@@ -31,6 +32,7 @@ struct AppUsage: Decodable, Identifiable {
 struct Backup: Decodable, Identifiable {
     let id, date, mode, suffix: String
     let available: Bool
+    let beforeRestore: Bool?
     var title: String {
         let format = ISO8601DateFormatter()
         format.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -44,6 +46,7 @@ struct Request: Encodable {
     var stacks = 2
     var exclude: [String] = []
     var hidden: [String] = []
+    var allow: [String] = []
     var plan: String?
     var device: String?
     var backup: String?
@@ -51,18 +54,21 @@ struct Request: Encodable {
 }
 
 struct Reply: Decodable {
-    let plan, name, connection, device, message, error, lastSync: String?
-    let followups, steps: [String]?
+    let plan, name, connection, device, message, error, lastSync, current: String?
+    let followups, steps, changes: [String]?
     let apps: [AppUsage]?
     let backups: [Backup]?
     let opens: Int?
     let days: Double?
 
-    func layout() throws -> LayoutPlan {
+    private func decode<T: Decodable>(_ json: String?) throws -> T {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return try decoder.decode(LayoutPlan.self, from: Data((plan ?? "").utf8))
+        return try decoder.decode(T.self, from: Data((json ?? "").utf8))
     }
+
+    func layout() throws -> LayoutPlan { try decode(plan) }
+    func currentLayout() -> LayoutPlan.Layout? { try? decode(current) }
 }
 
 struct EngineError: LocalizedError {

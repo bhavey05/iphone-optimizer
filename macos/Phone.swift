@@ -59,10 +59,21 @@ struct AppTile: View {
 }
 
 struct PhonePreview: View {
-    let plan: LayoutPlan
-    private var layout: LayoutPlan.Layout { plan.targetLayout }
+    let layout: LayoutPlan.Layout
+    var sample = false
 
-    private func widget(_ names: [String]) -> some View {
+    // Widgets already on the phone, packed into rows of two small ones or one wide one.
+    private func widgetRows(_ widgets: [Icon]) -> [[Icon]] {
+        widgets.reduce(into: []) { rows, widget in
+            if widget.size == "small", let last = rows.last, last.count == 1, last[0].size == "small" {
+                rows[rows.count - 1].append(widget)
+            } else {
+                rows.append([widget])
+            }
+        }
+    }
+
+    private func widget(_ names: [String], width: CGFloat = 105, height: CGFloat = 105) -> some View {
         let title = names.first ?? ""
         let weather = title == "Weather"
         return VStack(alignment: .leading, spacing: 5) {
@@ -70,10 +81,10 @@ struct PhonePreview: View {
                 Image(systemName: weather ? "cloud.sun.fill" : "square.stack.3d.up.fill")
                 Text(title).lineLimit(1).minimumScaleFactor(0.75)
             }.font(.system(size: 11, weight: .semibold))
-            if plan.sample && weather {
+            if sample && weather {
                 Text("68\u{00B0}").font(.system(size: 32, weight: .medium, design: .rounded))
                 Text("Partly cloudy").font(.caption)
-            } else if plan.sample && title == "Calendar" {
+            } else if sample && title == "Calendar" {
                 Text("12").font(.system(size: 32, weight: .bold, design: .rounded))
                 Text("Team sync  2 PM").font(.caption)
             } else {
@@ -81,7 +92,7 @@ struct PhonePreview: View {
                 Text(names.dropFirst().joined(separator: " + ")).font(.caption).lineLimit(2)
             }
         }
-        .padding(10).frame(width: 105, height: 105, alignment: .topLeading)
+        .padding(10).frame(width: width, height: height, alignment: .topLeading)
         .background(weather ? Color(hex: 0x2078cb) : .white, in: RoundedRectangle(cornerRadius: 20))
         .foregroundColor(weather ? .white : .ink)
         .help(names.joined(separator: " + "))
@@ -107,7 +118,9 @@ struct PhonePreview: View {
     }
 
     var body: some View {
-        let page = layout.pages.first ?? []
+        let first = layout.pages.first ?? []
+        let page = first.filter { $0.kind != "widget" }
+        let existing = widgetRows(first.filter { $0.kind == "widget" })
         VStack(spacing: 0) {
             HStack {
                 Text("9:41").fontWeight(.bold)
@@ -124,6 +137,19 @@ struct PhonePreview: View {
                         widget(layout.smartStacksToCreate[i].widgets)
                     }
                 }.frame(width: 224, alignment: .leading).padding(.vertical, 13)
+            }
+            if !existing.isEmpty {
+                VStack(spacing: 10) {
+                    ForEach(existing.indices, id: \.self) { row in
+                        HStack(spacing: 14) {
+                            ForEach(existing[row].indices, id: \.self) { i in
+                                let item = existing[row][i]
+                                widget([item.displayName], width: item.size == "small" ? 105 : 224,
+                                       height: item.size == "large" ? 224 : 105)
+                            }
+                        }.frame(width: 224, alignment: .leading)
+                    }
+                }.padding(.vertical, 8)
             }
             LazyVGrid(columns: Array(repeating: GridItem(.fixed(55), spacing: 4), count: 4), spacing: 11) {
                 ForEach(page.indices, id: \.self) { tile(page[$0]) }

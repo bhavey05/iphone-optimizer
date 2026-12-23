@@ -16,6 +16,7 @@ struct OptimizerApp: App {
 private enum Screen { case welcome, setup, layout, preferences, review, backups, finished }
 private enum Placement: String, CaseIterable {
     case automatic = "Automatic"
+    case allow = "Allow on Home"
     case noDock = "Outside Dock"
     case library = "App Library"
 }
@@ -29,18 +30,38 @@ private struct Workspace: View {
     @State private var notice: String?
     @State private var busy: String?
     @State private var confirmation: Request?
-    @State private var days = 30
-    @State private var stacks = 2
-    @State private var placement: [String: Placement] = [:]
+    @State private var showCurrent = false
+    // Setup asks people to quit and reopen the app, so their choices and place must survive that.
+    @AppStorage("days") private var days = 30
+    @AppStorage("stacks") private var stacks = 2
+    @AppStorage("placement") private var savedPlacement = ""
+    @AppStorage("settingUp") private var settingUp = false
     @State private var query = ""
     @State private var result = ""
 
     private var isSample: Bool { plan?.sample ?? true }
     private var previous: Screen { isSample ? .welcome : .layout }
+    private var rendering: Bool { CommandLine.arguments.contains("--render-demo") }
+
+    private var placement: [String: Placement] {
+        get {
+            let saved = (try? JSONDecoder().decode([String: String].self, from: Data(savedPlacement.utf8))) ?? [:]
+            return saved.compactMapValues(Placement.init(rawValue:))
+        }
+        nonmutating set {
+            let kept = newValue.filter { $0.value != .automatic }.mapValues(\.rawValue)
+            savedPlacement = (try? JSONEncoder().encode(kept)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        }
+    }
+
+    private func apps(_ choice: Placement) -> [String] {
+        placement.filter { $0.value == choice }.map(\.key).sorted()
+    }
 
     private func show(_ next: Screen) {
         notice = nil
         screen = next
+        if next == .setup { settingUp = true }
     }
 
     private func run(_ request: Request, status: String) {
@@ -57,8 +78,9 @@ private struct Workspace: View {
                     report = reply
                     plan = layout
                     review = nil
-                    show(layout.sample ? .welcome : .layout)
-                    if request.action == "demo" && CommandLine.arguments.contains("--render-demo") {
+                    if !layout.sample { settingUp = false }
+                    show(!layout.sample ? .layout : settingUp && !rendering ? .setup : .welcome)
+                    if request.action == "demo" && rendering {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
                             guard let view = NSApp.windows.first(where: { $0.isVisible && $0.canBecomeMain })?.contentView,
                                   let image = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { exit(1) }
@@ -70,6 +92,7 @@ private struct Workspace: View {
                     }
                 case "review":
                     review = reply
+                    showCurrent = false
                     show(.review)
                 case "backups":
                     backups = reply.backups ?? []
@@ -81,7 +104,7 @@ private struct Workspace: View {
                 default: break
                 }
             } catch {
-                if CommandLine.arguments.contains("--render-demo") { exit(1) }
+                if rendering { exit(1) }
                 if request.action == "apply" { screen = .layout }
                 notice = error.localizedDescription
             }
@@ -90,8 +113,7 @@ private struct Workspace: View {
 
     private func analyze() {
         run(Request(action: "analyze", days: days, stacks: stacks,
-                    exclude: placement.filter { $0.value == .noDock }.map(\.key),
-                    hidden: placement.filter { $0.value == .library }.map(\.key)),
+                    exclude: apps(.noDock), hidden: apps(.library), allow: apps(.allow)),
             status: "Reading synced app launches on this Mac...")
     }
 
@@ -123,10 +145,23 @@ private struct Workspace: View {
                     }
                     if let plan {
                         VStack(spacing: 21) {
-                            PhonePreview(plan: plan)
-                            Label(isSample ? "Sample layout" : "Proposed Home Screen",
-                                  systemImage: isSample ? "sparkles" : "iphone")
-                                .font(.system(size: 12, weight: .semibold)).foregroundColor(.ocean)
+                            let current = screen == .review ? review?.currentLayout() : nil
+                            let proposed = screen == .review ? (try? review?.layout())?.targetLayout : nil
+                            if showCurrent, let current {
+                                PhonePreview(layout: current)
+                            } else {
+                                PhonePreview(layout: proposed ?? plan.targetLayout, sample: isSample)
+                            }
+                            if current != nil {
+                                Picker("Preview", selection: $showCurrent) {
+                                    Text("Page 1 now").tag(true)
+                                    Text("After").tag(false)
+                                }.pickerStyle(.segmented).labelsHidden().frame(width: 200)
+                            } else {
+                                Label(isSample ? "Sample layout" : "Proposed Home Screen",
+                                      systemImage: isSample ? "sparkles" : "iphone")
+                                    .font(.system(size: 12, weight: .semibold)).foregroundColor(.ocean)
+                            }
                         }
                     } else { ProgressView() }
                 }.frame(width: 380).clipped()
@@ -148,7 +183,7 @@ private struct Workspace: View {
             }
         }
         .disabled(busy != nil)
-        .allowsHitTesting(!CommandLine.arguments.contains("--render-demo"))
+        .allowsHitTesting(!rendering)
         .ignoresSafeArea(.container, edges: .top)
         .background(.white)
         .foregroundColor(.ink)
@@ -176,7 +211,7 @@ private struct Workspace: View {
         } message: { request in
             Text(request.action == "apply"
                  ? "This replaces the Dock and Home Screen pages on \(review?.name ?? "your iPhone"). A backup will be saved on this Mac first."
-                 : "Backup \(request.backup ?? "") will replace the current layout on its original iPhone. Changes since that backup will be lost.")
+                 : "Backup \(request.backup ?? "") will replace the current layout on its original iPhone. The current layout is saved in Backups first.")
         }
     }
 
@@ -242,7 +277,7 @@ private struct Workspace: View {
         case .preferences:
             heading("PREFERENCES", "Tune your layout")
             options
-            detail("Automatic follows usage and default distraction exclusions. Outside Dock keeps an app eligible for Page 1.")
+            detail("Automatic follows usage, but keeps social apps such as Instagram in App Library. Choose Allow on Home to include one. Outside Dock keeps an app eligible for Page 1. Your choices are saved on this Mac.")
             TextField("Filter by app name", text: $query).textFieldStyle(.roundedBorder)
             List((report?.apps ?? []).filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }) { app in
                 HStack {
@@ -263,11 +298,15 @@ private struct Workspace: View {
         case .review:
             heading("REVIEW CHANGES", review?.name ?? "iPhone")
             detail("\(review?.connection ?? "")  /  Device ending in \(String(review?.device?.suffix(6) ?? ""))")
+            VStack(alignment: .leading, spacing: 6) {
+                Text("What changes").font(.headline)
+                ForEach(review?.changes ?? [], id: \.self) { Text($0).font(.callout).fixedSize(horizontal: false, vertical: true) }
+            }
             ForEach(review?.steps ?? [], id: \.self) { step in row("checkmark.circle", step, "") }
             detail("Experimental: all current pages and the Dock are replaced. Other apps stay installed in App Library. Keep an independent backup and check your iPhone afterwards.")
             ForEach(review?.followups ?? [], id: \.self) { detail($0) }
             primary("Back up and apply...", "iphone") {
-                confirmation = Request(action: "apply", plan: report?.plan, device: review?.device, confirmed: true)
+                confirmation = Request(action: "apply", plan: review?.plan, device: review?.device, confirmed: true)
             }
             back
         case .backups:
@@ -280,7 +319,7 @@ private struct Workspace: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(backup.title).font(.headline)
-                            Text(backup.available ? "iPhone ending in \(backup.suffix)" : "Manual recovery only (\(backup.mode))")
+                            Text(backup.available ? "iPhone ending in \(backup.suffix)" + (backup.beforeRestore == true ? ", saved before a restore" : "") : "Manual recovery only (\(backup.mode))")
                                 .font(.caption).foregroundColor(.secondary)
                         }
                         Spacer()
