@@ -277,11 +277,6 @@ class MirrorTransport:
         self.call_tool("long_press", {"x": x, "y": y, "duration_ms": duration_ms})
         self._sleep(wait)
 
-    def swipe(self, x1: int, y1: int, x2: int, y2: int, duration_ms: int = 200, wait: float = 0.8) -> None:
-        self.focus_mirror()
-        self.call_tool("swipe", {"from_x": x1, "from_y": y1, "to_x": x2, "to_y": y2, "duration_ms": duration_ms})
-        self._sleep(wait)
-
     @contextmanager
     def _touch(self, x: int, y: int) -> Iterator[None]:
         """Hold a finger down for the block. Always lift it, even if a move fails."""
@@ -397,9 +392,11 @@ class MirrorTransport:
                 return "present" if near else "elsewhere"
         # The drag returns to the page next to App Library. Stop rather than
         # placing Page 1 icons on another page or typing into an unrelated app.
-        self.swipe(300, 255, 20, 255, duration_ms=100, wait=1.0)
+        # A touch, because iPhone Mirroring ignores mirroir's scroll-based swipe on the Home Screen.
+        self.drag_touch(290, 592, 40, 592, hold_before=0, move_ms=200, hold_after=0)
+        self._sleep(0.5)
         search = next(((x, y) for label, x, y in self.describe_screen()
-                       if label.casefold() == "app library" and y < 170), None)
+                       if label.casefold().endswith("app library") and y < 170), None)  # The magnifier can read as "Q"
         if not search:
             raise HumanActionRequired(
                 PauseReason.SCREEN_MISMATCH,

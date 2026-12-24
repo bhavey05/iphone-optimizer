@@ -14,6 +14,6 @@
     <key>LSMinimumSystemVersion</key><string>15.0</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>LSApplicationCategoryType</key><string>public.app-category.utilities</string>
-    <key>NSLocalNetworkUsageDescription</key><string>Find your trusted iPhone for layout changes and recovery over Finder Wi-Fi sync.</string>
+    <key>NSLocalNetworkUsageDescription</key><string>Find and connect to your iPhone on this Wi-Fi network, so you do not need a cable.</string>
 </dict>
 </plist>

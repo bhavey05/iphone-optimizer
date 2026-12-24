@@ -2,13 +2,13 @@
 
 from datetime import datetime, timedelta, timezone
 
-from .optimizer.engine import OptimizationPlan, OptimizerEngine
+from .optimizer.engine import OptimizationPlan, OptimizerConfig, OptimizerEngine
 from .telemetry.biome import AppMetrics, BiomeSummary, LaunchSurface, friendly_name
 
 DEMO_DEVICE = "sample-data"
 
 
-def demo_plan() -> OptimizationPlan:
+def demo_plan(smart_stacks: int = 2) -> OptimizationPlan:
     # Weekly launches, searches and median session length, all fictional.
     sample = [
         ("com.apple.MobileSMS", 168, 21, 40),
@@ -44,4 +44,4 @@ def demo_plan() -> OptimizationPlan:
         widget_candidates=[a for a in apps if a.median_duration_s <= 15],
         daily_friction_cost=sum(a.friction_score for a in apps) / 7,
     )
-    return OptimizerEngine().build_plan(summary)
+    return OptimizerEngine(OptimizerConfig(smart_stacks=smart_stacks)).build_plan(summary)

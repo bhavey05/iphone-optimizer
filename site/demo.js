@@ -12,14 +12,13 @@ const apps = {
   Weather: ["#66c9ff,#2256e9", '<circle cx="18" cy="10" r="7" fill="#ffdd4c"/><path d="M5 24a5 5 0 0 1 0-10 7.5 7.5 0 0 1 14 0 5 5 0 0 1 0 10Z"/>', 7],
   Reminders: ["#6bd7c4,#148a80", '<path d="M12 7h12m-12 7h12m-12 7h12M3 6l2 2 3-4m-5 9 2 2 3-4M3 20l2 2 3-4" stroke="white" stroke-width="2" fill="none" stroke-linecap="round"/>', 7],
   Clock: ["#32475d,#0d1223", '<circle cx="14" cy="14" r="11" stroke="white" stroke-width="2" fill="none"/><path d="M14 6v8l5 3" stroke="white" stroke-width="2.2" fill="none" stroke-linecap="round"/>', 7],
-  "Food & Pay": ["#c8d6ce,#88b0ac", '<rect x="2" y="2" width="11" height="11" rx="3" fill="#254957"/><rect x="15" y="2" width="11" height="11" rx="3" fill="#1977cf"/><path d="M5 5v3a2 2 0 0 0 4 0V5m10 0 2 5 2-5" fill="none" stroke="white" stroke-width="1.3"/>', 14],
   "Uber Eats": ["#546567,#132627", '<path d="M7 6v10a7 7 0 0 0 14 0V6" fill="none" stroke="white" stroke-width="4"/>', 7],
   Venmo: ["#4cb0fe,#1977cf", '<path d="M6 5l7 18h3l7-18" fill="none" stroke="white" stroke-width="4"/>', 7],
   Reddit: ["#ff8c50,#ee4300", '<ellipse cx="14" cy="16" rx="12" ry="9"/><path d="m13 10 3-7h6" fill="none" stroke="white" stroke-width="2"/><circle cx="9" cy="15" r="2" fill="#ec4600"/><circle cx="19" cy="15" r="2" fill="#ec4600"/>', 42]
 };
 const layouts = {
-  after: {page: ["Maps", "Music", "Camera", "Notes", "Calendar", "Weather", "Reminders", "Clock", "Food & Pay"],
-          dock: ["Gmail", "Messages", "Safari", "Slack"]},
+  after: {page: ["Maps", "Music", "Camera", "Notes", "Calendar", "Weather", "Reminders", "Clock", "Uber Eats", "Venmo"],
+          dock: ["Messages", "Gmail", "Safari", "Slack"]},
   before: {page: ["Uber Eats", "Reminders", "Gmail", "Clock", "Reddit", "Messages", "Venmo", "Weather", "Slack", "Calendar", "Safari"],
            dock: ["Camera", "Music", "Notes", "Maps"]}
 };
@@ -41,13 +40,11 @@ function explain(name) {
   selected = name;
   const count = apps[name][2];
   const destination = layouts.after.dock.includes(name) ? "Dock"
-    : name === "Reddit" ? "App Library" : ["Venmo", "Uber Eats"].includes(name) ? "folder" : "Page 1";
+    : name === "Reddit" ? "App Library" : "Page 1";
   demo.querySelector(".arrow").style.visibility = name === "Gmail" && mode === "after" ? "visible" : "hidden";
   drawIcon(tip.querySelector(".tile"), name);
   tip.querySelector("strong").textContent = mode === "before" ? `${name} before` : `${name} in ${destination}`;
-  if (name === "Food & Pay") tip.querySelector("strong").textContent = "Food & Pay folder";
-  tip.querySelector("small").textContent = name === "Food & Pay" ? "Uber Eats + Venmo"
-    : name === "Reddit" ? "Move to App Library"
+  tip.querySelector("small").textContent = name === "Reddit" ? "Move to App Library"
     : mode === "before" ? `Suggest: ${destination}` : `${count} searches last week`;
 }
 

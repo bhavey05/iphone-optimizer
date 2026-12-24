@@ -2,24 +2,31 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
 from typing import Any
 
 from pydantic import BaseModel, Field
 
 from ..model.layout import (
+    MAX_PAGES,
     NEVER_ON_HOME_SCREEN,
     AppItem,
     FolderItem,
     GridItem,
     LayoutState,
     SmartStackSpec,
+    WidgetItem,
     WidgetSize,
+    app_icons,
+    app_name,
     can_place,
+    fingerprint,
     pin_apps,
     placed_bundle_ids,
 )
-from ..telemetry.biome import BiomeSummary, LaunchSurface
+from ..telemetry.biome import BiomeSummary, friendly_name, is_system_screen
+
+PAGE_CELLS = 24
+MIN_APP_CELLS = 8
 
 DEFAULT_DISTRACTION_BUNDLES: set[str] = {
     "com.reddit.Reddit",
@@ -73,10 +80,11 @@ WIDGET_CAPABLE_BUNDLES: dict[str, str] = {
 
 class OptimizerConfig(BaseModel):
     dock_size: int = 4
-    smart_stacks: int = Field(default=2, ge=0, le=2)
+    smart_stacks: int = Field(default=0, ge=0, le=2)
     keep_in_library: set[str] = Field(default_factory=lambda: set(DEFAULT_DISTRACTION_BUNDLES))
     exclude_from_dock: set[str] = Field(default_factory=set)
     pin_in_dock: list[str] = Field(default_factory=list)
+    pin_on_page: set[str] = Field(default_factory=set)
     preserve_original_page_hidden: bool = True
     max_folders: int = 3
     include_focus_recommendations: bool = True
@@ -85,16 +93,36 @@ class OptimizerConfig(BaseModel):
 class OptimizationPlan(BaseModel):
     device_id: str
     target_layout: LayoutState
-    current_daily_friction: float
-    estimated_daily_friction_after: float
-    estimated_daily_high_friction_saved: float
-    estimated_monthly_trips_saved: int
-    estimated_friction_reduction_pct: float
+    # Opens from an icon or a search, and how many of them were searches, for each app.
+    launches: dict[str, int] = Field(default_factory=dict)
+    searches: dict[str, int] = Field(default_factory=dict)
     dock_rationale: list[str] = Field(default_factory=list)
     smart_stack_rationale: list[str] = Field(default_factory=list)
     kept_hidden_apps: list[str] = Field(default_factory=list)
     focus_mode_hints: list[str] = Field(default_factory=list)
     ascii_preview: str = ""
+    # Apps the user put on Page 1.
+    pinned: list[str] = Field(default_factory=list)
+    # Widgets the user switched on or off for Page 1, by identifier. The others stay where they are.
+    widget_choices: dict[str, bool] = Field(default_factory=dict)
+    # Apps the user sent to App Library. All other apps stay on the Home Screen.
+    to_library: list[str] = Field(default_factory=list)
+    # The phone layout this plan was fitted to. If the phone no longer matches it, the plan needs a new review.
+    fitted_to: str | None = None
+
+    def worth(self, item: AppItem | FolderItem) -> float:
+        """How much a spot on Page 1 is used. A search counts twice, because it also takes typing. A folder takes a second tap, so it counts half."""
+        if isinstance(item, FolderItem):
+            return sum(map(self.worth, item.all_apps)) / 2
+        return self.launches.get(item.bundle_id, 0) + self.searches.get(item.bundle_id, 0)
+
+    def impact(self, layout: LayoutState) -> dict[str, int]:
+        """What the Dock and Page 1 of a layout put one tap away."""
+        near = {item.bundle_id for row in [layout.dock, *layout.pages[:1]] for item in row if isinstance(item, AppItem)}
+        return {
+            "one_tap_pct": round(100 * sum(self.launches.get(bid, 0) for bid in near) / max(sum(self.launches.values()), 1)),
+            "searches_covered": sum(self.searches.get(bid, 0) for bid in near), "searches": sum(self.searches.values()),
+        }
 
 
 class OptimizerEngine:
@@ -111,22 +139,25 @@ class OptimizerEngine:
         metrics_by_id = {a.bundle_id: a for a in summary.apps}
         eligible = [
             a for a in summary.apps
-            if a.bundle_id not in self.config.keep_in_library | NEVER_ON_HOME_SCREEN and a.opens >= 3
+            if a.bundle_id not in self.config.keep_in_library | NEVER_ON_HOME_SCREEN and not is_system_screen(a.bundle_id)
+            and (a.opens >= 3 or a.bundle_id in self.config.pin_on_page)
         ]
 
-        # 1. Pick Dock (4 highest manual-launch + co-usage core loop apps)
-        co_usage_bonus: dict[str, float] = defaultdict(float)
-        for pair in summary.transitions[:15]:
-            co_usage_bonus[pair.source] += pair.count * 0.6
-            co_usage_bonus[pair.target] += pair.count * 0.6
-
-        dock_candidates = [
-            a for a in eligible if a.bundle_id not in self.config.exclude_from_dock
-        ]
-        dock_candidates.sort(
-            key=lambda a: (a.manual_opens * 1.2 + a.high_friction_opens * 1.5 + co_usage_bonus[a.bundle_id]),
-            reverse=True,
+        launches = {
+            a.bundle_id: a.launches for a in summary.apps
+            if a.launches and a.bundle_id not in NEVER_ON_HOME_SCREEN and not is_system_screen(a.bundle_id)
+        }
+        plan = OptimizationPlan(
+            device_id=summary.device_id, target_layout=LayoutState(), launches=launches,
+            searches={a.bundle_id: a.search_opens for a in summary.apps if a.search_opens and a.bundle_id in launches},
+            pinned=sorted(self.config.pin_on_page),
         )
+
+        # 1. The Dock is one tap away on every page, so it gets the apps that are used the most.
+        ranked = sorted(
+            eligible, key=lambda a: (a.bundle_id in self.config.pin_on_page, plan.worth(AppItem(bundle_id=a.bundle_id)), a.opens), reverse=True,
+        )
+        dock_candidates = [a for a in ranked if a.bundle_id not in self.config.exclude_from_dock | self.config.pin_on_page]
 
         dock_ids: list[str] = []
         for bid in self.config.pin_in_dock:
@@ -141,7 +172,7 @@ class OptimizerEngine:
         dock_items = [
             AppItem(
                 bundle_id=bid,
-                display_name=metrics_by_id[bid].display_name if bid in metrics_by_id else bid,
+                display_name=metrics_by_id[bid].display_name if bid in metrics_by_id else friendly_name(bid),
             )
             for bid in dock_ids
         ]
@@ -153,36 +184,19 @@ class OptimizerEngine:
         widget_slots = 8 if smart_stacks else 0
         remaining_page1_slots = max(24 - widget_slots, 0)
 
-        # 3. Build semantic folders for long-tail searched/grouped apps
+        # 3. Fill Page 1 with the most used apps. A folder of the others gets a spot only if it is used more than the app there.
+        others = [AppItem(bundle_id=a.bundle_id, display_name=a.display_name) for a in ranked if a.bundle_id not in dock_set]
+        direct_apps, left_over = others[:remaining_page1_slots], others[remaining_page1_slots:]
         folders: list[FolderItem] = []
-        foldered_ids: set[str] = set()
         for folder_name, rule_bundles in FOLDER_RULES.items():
-            if len(folders) >= self.config.max_folders:
-                break
-            members = [
-                a for a in eligible
-                if a.bundle_id in rule_bundles and a.bundle_id not in dock_set
-            ]
-            members.sort(key=lambda a: (a.friction_score, a.opens), reverse=True)
-            if len(members) >= 2:
-                app_items = [AppItem(bundle_id=m.bundle_id, display_name=m.display_name) for m in members[:9]]
-                folders.append(FolderItem(display_name=folder_name, pages=[app_items]))
-                foldered_ids.update(m.bundle_id for m in members[:9])
-
-        # 4. Fill remaining direct Page 1 slots with top high-friction / frequent apps
-        direct_budget = max(remaining_page1_slots - len(folders), 0)
-        direct_candidates = [
-            a for a in eligible
-            if a.bundle_id not in dock_set and a.bundle_id not in foldered_ids
-        ]
-        direct_candidates.sort(
-            key=lambda a: (a.high_friction_opens * 2.0 + a.search_opens * 2.5 + a.opens),
-            reverse=True,
-        )
-        direct_apps = [
-            AppItem(bundle_id=a.bundle_id, display_name=a.display_name)
-            for a in direct_candidates[:direct_budget]
-        ]
+            members = [item for item in left_over if item.bundle_id in rule_bundles][:9]
+            folder = FolderItem(display_name=folder_name, pages=[members])
+            if (
+                len(members) > 1 and direct_apps and len(folders) < self.config.max_folders
+                and direct_apps[-1].bundle_id not in self.config.pin_on_page and plan.worth(folder) > plan.worth(direct_apps[-1])
+            ):
+                direct_apps.pop()
+                folders.append(folder)
 
         page1_items: list[GridItem] = [*direct_apps, *folders]
 
@@ -196,7 +210,7 @@ class OptimizerEngine:
 
         # Preserve original Page 1 as a hidden trailing page for instant revert if provided
         if current_layout and current_layout.pages and self.config.preserve_original_page_hidden:
-            placed_p1 = set(dock_set) | {a.bundle_id for a in direct_apps} | foldered_ids
+            placed_p1 = dock_set | {app.bundle_id for item in page1_items for app in (item.all_apps if isinstance(item, FolderItem) else [item])}
             # Keep original page's existing widgets intact on hidden Page 2 for zero-loss rollback
             preserved = [
                 item for item in current_layout.pages[0]
@@ -222,38 +236,8 @@ class OptimizerEngine:
             if a.bundle_id not in placed_now
         ]
 
-        # 5. Estimate friction savings (high-friction App Library/Search launches -> 1-tap Home/Dock!)
-        days = max(summary.days, 0.1)
-        direct_and_dock = dock_set | {a.bundle_id for a in direct_apps}
-        saved_high_friction_total = 0.0
-        saved_cost_total = 0.0
-        for a in summary.apps:
-            if a.bundle_id in direct_and_dock:
-                saved_high_friction_total += a.high_friction_opens
-                # App Library/Search cost (~3.5-5.0) drops to Home/Dock (1.0)
-                saved_cost_total += (
-                    a.surface_counts.get(LaunchSurface.APP_LIBRARY_CATEGORY.value, 0) * 2.5
-                    + a.surface_counts.get(LaunchSurface.APP_LIBRARY_SEARCH.value, 0) * 4.0
-                    + a.surface_counts.get(LaunchSurface.SPOTLIGHT.value, 0) * 3.0
-                    + a.surface_counts.get(LaunchSurface.APP_LIBRARY_SUGGESTED.value, 0) * 1.5
-                    + a.surface_counts.get(LaunchSurface.APP_LIBRARY_RECENTS.value, 0) * 1.5
-                )
-            elif a.bundle_id in foldered_ids:
-                saved_high_friction_total += a.high_friction_opens * 0.75
-                saved_cost_total += a.high_friction_opens * 1.5
-
-        daily_saved_trips = round(saved_high_friction_total / days, 1)
-        monthly_saved_trips = int(round(daily_saved_trips * 30.0))
-        daily_cost_after = round(max(summary.daily_friction_cost - (saved_cost_total / days), 0.0), 1)
-        reduction_pct = (
-            round(100.0 * (summary.daily_friction_cost - daily_cost_after) / summary.daily_friction_cost, 1)
-            if summary.daily_friction_cost > 0
-            else 0.0
-        )
-
         dock_rationale = [
-            f"{metrics_by_id[b].display_name}: {metrics_by_id[b].opens} opens "
-            f"({metrics_by_id[b].high_friction_opens} via App Library/Search)"
+            f"{metrics_by_id[b].display_name}: {metrics_by_id[b].launches} opens from an icon or search, {metrics_by_id[b].search_opens} of them searches"
             for b in dock_ids
             if b in metrics_by_id
         ]
@@ -267,19 +251,10 @@ class OptimizerEngine:
         ]
         focus_hints = self._focus_hints(summary) if self.config.include_focus_recommendations else []
 
-        plan = OptimizationPlan(
-            device_id=summary.device_id,
-            target_layout=target,
-            current_daily_friction=summary.daily_friction_cost,
-            estimated_daily_friction_after=daily_cost_after,
-            estimated_daily_high_friction_saved=daily_saved_trips,
-            estimated_monthly_trips_saved=monthly_saved_trips,
-            estimated_friction_reduction_pct=reduction_pct,
-            dock_rationale=dock_rationale,
-            smart_stack_rationale=stack_rationale,
-            kept_hidden_apps=kept_hidden,
-            focus_mode_hints=focus_hints,
-        )
+        plan = plan.model_copy(update={
+            "target_layout": target, "dock_rationale": dock_rationale, "smart_stack_rationale": stack_rationale,
+            "kept_hidden_apps": kept_hidden, "focus_mode_hints": focus_hints,
+        })
         plan.ascii_preview = render_ascii_layout(target)
         return plan
 
@@ -331,8 +306,7 @@ def fit_to_device(plan: OptimizationPlan, installed_apps: dict[str, dict[str, An
         out = []
         for app in apps:
             if can_place(app.bundle_id, installed_apps):
-                name = installed_apps[app.bundle_id].get("CFBundleDisplayName") or app.display_name
-                out.append(app.model_copy(update={"display_name": str(name)}))
+                out.append(app.model_copy(update={"display_name": app_name(installed_apps[app.bundle_id], app.display_name)}))
             else:
                 dropped.append(app.display_name or app.bundle_id)
         return out
@@ -364,7 +338,115 @@ def fit_to_device(plan: OptimizationPlan, installed_apps: dict[str, dict[str, An
         "dock": fit(layout.dock), "pages": pages, "pins": pins, "smart_stacks_to_create": stacks,
         "app_library": [app for app in layout.app_library if can_place(app.bundle_id, installed_apps)],
     })
-    return plan.model_copy(update={"target_layout": target, "ascii_preview": render_ascii_layout(target)}), dropped
+    return plan.model_copy(update={
+        "target_layout": target, "ascii_preview": render_ascii_layout(target),
+        "launches": {bid: count for bid, count in plan.launches.items() if can_place(bid, installed_apps)},
+        "searches": {bid: count for bid, count in plan.searches.items() if can_place(bid, installed_apps)},
+    }), dropped
+
+
+def cells(row: list[GridItem]) -> int:
+    return sum(item.size.slot_cost if isinstance(item, WidgetItem) else 1 for item in row)
+
+
+def merge_with_phone(plan: OptimizationPlan, before: LayoutState) -> OptimizationPlan:
+    """Lay the plan's Dock and Page 1 over the phone's own layout, and keep the rest of the Home Screen.
+
+    Page 1 widgets stay on top, unless the user chose others. What no longer fits goes to Page 2, not to App Library. Plans are saved
+    and sent as JSON, so they only name each item. preserve_items adds the phone's own data when writing.
+    """
+    layout = plan.target_layout
+    icons: dict[str, AppItem] = {}
+    for icon in app_icons(before):
+        icons.setdefault(icon.bundle_id, icon.model_copy(update={"raw": None}))
+    used: set[str] = set()
+
+    def planned(row: list[Any]) -> list[Any]:
+        """Use the icon that is already on the phone. If an app has several, use the first one."""
+        out = []
+        for item in row:
+            if isinstance(item, FolderItem):
+                out.append(item.model_copy(update={"pages": [planned(page) for page in item.pages]}))
+            elif isinstance(item, AppItem):
+                out.append(icons.get(item.bundle_id, item))
+                used.add(out[-1].key)
+        return out
+
+    def rest(row: list[Any]) -> list[Any]:
+        out = []
+        for item in row:
+            if isinstance(item, FolderItem):
+                pages = [page for page in map(rest, item.pages) if page]
+                if sum(map(len, pages)) == 1 < len(item.all_apps):
+                    out += pages[0]  # Do not leave a folder with one app in it.
+                elif pages:
+                    out.append(item.model_copy(update={"pages": pages, "raw": None}))
+            elif isinstance(item, WidgetItem):
+                if not any(item is widget for widget in kept):
+                    out.append(item.model_copy(update={"raw": None}))
+            elif item.key not in used and item.bundle_id not in plan.to_library:  # All its icons leave, or iOS keeps one.
+                out.append(item.model_copy(update={"raw": None}))
+        return out
+
+    kept: list[GridItem] = []
+    for number, page in enumerate(before.pages):
+        for item in page:
+            if (
+                isinstance(item, WidgetItem) and cells([*kept, item]) <= PAGE_CELLS - MIN_APP_CELLS
+                and plan.widget_choices.get(item.unique_identifier or "", number == 0)
+            ):
+                kept.append(item)
+    taken = cells(kept)
+    stacks = layout.smart_stacks_to_create
+    if kept:
+        # Only a single small widget, at the top left, leaves reserved space.
+        stacks = [stack.model_copy(update={"slot_name": "top_right"}) for stack in stacks[:max(8 - taken, 0) // 4]]
+    # The least used leave Page 1 first, and what the user put there leaves last.
+    wanted = layout.pages[0] if layout.pages else []
+    room = PAGE_CELLS - max(taken, 8 if stacks else 0)
+    leaving = sorted(
+        reversed(wanted), key=lambda item: (isinstance(item, AppItem) and item.bundle_id in plan.pinned, plan.worth(item)),
+    )[:max(len(wanted) - room, 0)]
+    dock, first = planned(layout.dock), planned([item for item in wanted if item not in leaving])
+    # A new folder with no spot is not made, so its apps stay where they are.
+    next_best = planned([item for item in wanted if item in leaving and isinstance(item, AppItem)])
+    left, *others = map(rest, before.pages or [[]])
+    others = [page for page in others if page]
+
+    second = [
+        *(item for item in left if isinstance(item, WidgetItem)), *next_best, *rest(before.dock),
+        *(item for item in left if not isinstance(item, WidgetItem)),
+    ]
+    if second:
+        if others:
+            # Use Page 2 if the least used apps that do not fit there have room on Page 3. Only then is no new page needed.
+            both = [*second, *others[0]]
+            extra = max(cells(both) - PAGE_CELLS, 0)
+            spill = sorted(
+                (item for item in reversed(both) if isinstance(item, AppItem)), key=lambda item: (not item.item_id, plan.worth(item)),
+            )[:extra]
+            if len(spill) == extra and (not extra or len(others) > 1 and cells(others[1]) + extra <= PAGE_CELLS):
+                second = [item for item in both if item not in spill]
+                others.pop(0)
+                if spill:
+                    others[0] = [*others[0], *(item for item in both if item in spill)]
+        if len(others) + 2 <= MAX_PAGES:
+            others.insert(0, [])
+        for item in sorted(second, key=lambda item: not isinstance(item, WidgetItem)):
+            page = next((page for page in others if cells([*page, item]) <= PAGE_CELLS), None)
+            if page is None:
+                others.append(page := [])
+            page.append(item)
+
+    target = layout.model_copy(update={
+        "dock": dock, "pages": [[*(item.model_copy(update={"raw": None}) for item in kept), *first], *others], "smart_stacks_to_create": stacks,
+        "pins": [pin_apps(first, 8 if stacks else 0)] if layout.pins else [],
+    })
+    placed = placed_bundle_ids(target)
+    target.app_library = [app for app in layout.app_library if app.bundle_id not in placed]
+    return plan.model_copy(update={
+        "target_layout": target, "ascii_preview": render_ascii_layout(target), "fitted_to": fingerprint(before),
+    })
 
 
 def render_ascii_layout(layout: LayoutState) -> str:

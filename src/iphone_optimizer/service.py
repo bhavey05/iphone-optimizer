@@ -23,13 +23,14 @@ from .executor.runner import (
     exclusive,
     write_atomic,
 )
-from .model.layout import layout_changes, placed_bundle_ids, preserve_widgets, validate_layout
+from .model.layout import app_icons, can_place, fingerprint, layout_changes, placed_bundle_ids, validate_layout
 from .optimizer.engine import (
     DEFAULT_DISTRACTION_BUNDLES,
     OptimizationPlan,
     OptimizerConfig,
     OptimizerEngine,
     fit_to_device,
+    merge_with_phone,
 )
 from .telemetry.biome import (
     DEFAULT_BIOME_REMOTE_DIR,
@@ -88,11 +89,14 @@ def build_optimization_plan(
     days: int = 30,
     exclude_from_dock: list[str] | None = None,
     keep_in_library: list[str] | None = None,
-    smart_stacks: int = 2,
+    smart_stacks: int = 0,
     remote_root: Path = DEFAULT_BIOME_REMOTE_DIR,
     allow_on_home: list[str] | None = None,
+    pin_in_dock: list[str] | None = None,
+    pin_on_page: list[str] | None = None,
 ) -> tuple[BiomeSummary, OptimizationPlan]:
-    allowed, kept = set(allow_on_home or []), set(keep_in_library or [])
+    allowed = {*(allow_on_home or []), *(pin_in_dock or []), *(pin_on_page or [])}
+    kept = set(keep_in_library or [])
     if allowed & kept:
         raise ValueError("Apps cannot be both allowed and kept in App Library: " + ", ".join(sorted(allowed & kept)))
     hidden = (DEFAULT_DISTRACTION_BUNDLES - allowed) | kept
@@ -100,11 +104,14 @@ def build_optimization_plan(
         smart_stacks=smart_stacks,
         keep_in_library=hidden,
         exclude_from_dock=set(exclude_from_dock or []),
+        pin_in_dock=pin_in_dock or [],
+        pin_on_page=set(pin_on_page or []),
     )
     summary = analyze_biome(days=days, remote_root=remote_root)
     plan = OptimizerEngine(cfg).build_plan(summary)
     if not placed_bundle_ids(plan.target_layout):
         raise RuntimeError("No eligible apps yet. Use a longer --days window or wait for more launches to sync.")
+    plan.to_library = sorted(kept)
     return summary, plan
 
 
@@ -153,6 +160,7 @@ async def run_apply(
     errors = validate_layout(plan.target_layout)
     if errors:
         raise ValueError("Invalid layout: " + "; ".join(errors))
+    needs_widgets = bool(plan.target_layout.smart_stacks_to_create)
     caps = await probe_capabilities(remote_root=None, mode=mode)
     if dry_run and mode == ExecutionMode.AUTO and not (caps.has_mirror or caps.has_any_lockdown):
         transport_plan = TransportPlan(
@@ -163,7 +171,7 @@ async def run_apply(
         transport_plan = negotiate_transport(
             caps,
             requested=mode,
-            needs_widgets=bool(plan.target_layout.smart_stacks_to_create),
+            needs_widgets=needs_widgets,
             needs_hidden_pages=bool(plan.target_layout.hidden_pages),
         )
     if expected_udid is not None and (
@@ -181,12 +189,34 @@ async def run_apply(
     snapshot = changes = None
     if ld is not None:
         snapshot = before, _, installed = await ld.read_layout()
-        plan, unavailable = fit_to_device(plan, installed)
+        fitted, unavailable = plan.fitted_to == fingerprint(before), []
+        if fitted:
+            # What is already on the phone can stay, even if it could not be added now, such as an offloaded app.
+            on_phone = {icon.key for icon in app_icons(before)}
+            unavailable = [
+                icon.display_name for icon in app_icons(plan.target_layout)
+                if icon.key not in on_phone and not can_place(icon.bundle_id, installed)
+            ]
+        if not fitted or (unavailable and not reviewed):
+            fitted = False
+            plan, unavailable = fit_to_device(plan, installed)
         if unavailable and reviewed:
             raise RuntimeError(f"No longer available on this iPhone: {', '.join(unavailable)}. Review the plan again before applying.")
         if not placed_bundle_ids(plan.target_layout):
             raise RuntimeError("None of the planned apps are on this iPhone. Check that the right phone is connected.")
-        changes = layout_changes(before, preserve_widgets(plan.target_layout, before), unavailable)
+
+        if not fitted:
+            if reviewed:
+                raise RuntimeError("The Home Screen changed after the review. Review the plan again before applying.")
+            plan = merge_with_phone(plan, before)
+        if errors := validate_layout(plan.target_layout):
+            raise ValueError(" ".join(errors))
+        if needs_widgets and not plan.target_layout.smart_stacks_to_create:
+            # Nothing is left to add by hand, so drop that follow-up.
+            transport_plan = negotiate_transport(
+                caps, transport_plan.selected_mode, needs_widgets=False, needs_hidden_pages=bool(plan.target_layout.hidden_pages),
+            )
+        changes = layout_changes(before, plan.target_layout, unavailable)
     mirror = MirrorTransport() if (transport_plan.uses_mirror and not dry_run) else None
     executor = HybridExecutor(state_dir=state_dir, lockdown=ld, mirror=mirror)
     executor.snapshot = snapshot
@@ -204,7 +234,7 @@ async def run_resume(run_id: str, state_dir: Path = DEFAULT_STATE_DIR, skip: boo
     if existing.status not in RESUMABLE:
         return await executor.resume_run(run_id)
     if any(s.kind == "lockdown_apply" and s.status != StepStatus.COMPLETED for s in existing.steps):
-        executor.lockdown = await _paired_device(existing.lockdown_udid)
+        executor.lockdown = await paired_device(existing.lockdown_udid)
     mirror = MirrorTransport() if existing.mode in (ExecutionMode.HYBRID, ExecutionMode.MIRROR) else None
     executor.mirror = mirror
     try:
@@ -214,7 +244,7 @@ async def run_resume(run_id: str, state_dir: Path = DEFAULT_STATE_DIR, skip: boo
             mirror.close()
 
 
-async def _paired_device(udid: str | None) -> LockdownTransport:
+async def paired_device(udid: str | None) -> LockdownTransport:
     if not udid:
         raise ValueError("No original iPhone ID recorded. Cannot select a device automatically.")
     caps = await probe_capabilities(remote_root=None, mode=ExecutionMode.LOCKDOWN)
@@ -265,14 +295,14 @@ async def run_restore(
         archive = plistlib.loads(raw_file.read_bytes()) if raw_file.is_file() else json.loads(legacy.read_text())
     except plistlib.InvalidFileException as exc:
         raise ValueError("The icon archive is corrupt.") from exc
-    ld = await _paired_device(original or udid)
+    ld = await paired_device(original or udid)
     with exclusive(state_dir):
         # The current layout may be the one the user wants back, so save it before replacing it.
-        state, raw, _ = await ld.read_layout()
+        state, raw, installed = await ld.read_layout()
         safety_id = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
         HybridExecutor(state_dir).save_backup(safety_id, state, raw, ld.udid or "", reason="before_restore")
         try:
-            result = await ld.restore_archive(archive)
+            result = await ld.restore_archive(archive, state, installed)
         except Exception as exc:
             reason = str(exc) or f"The restore stopped ({type(exc).__name__})."
             raise RuntimeError(f"{reason} The previous layout is saved as backup {safety_id}.") from exc

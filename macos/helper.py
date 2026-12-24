@@ -10,7 +10,7 @@ from iphone_optimizer.desktop import respond
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--check-driver"]:
-        for module in ("lockdown", "services.installation_proxy", "services.springboard"):
+        for module in ("lockdown", "remote.userspace_tunnel", "services.installation_proxy", "services.springboard"):
             importlib.import_module("pymobiledevice3." + module)
         print("Device driver loaded")
     else:

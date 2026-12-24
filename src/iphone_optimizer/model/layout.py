@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import uuid
+from collections import Counter
 from datetime import datetime
 from enum import Enum
-from typing import Any, Literal, Union
+from typing import Any, Callable, Iterator, Literal, Union
 
 from pydantic import BaseModel, Field
 
@@ -18,6 +20,8 @@ NEVER_ON_HOME_SCREEN: set[str] = {
     "com.apple.webapp",
     "com.apple.appleseed.FeedbackAssistant",
 }
+MAX_PAGES = 15
+SAFARI = "com.apple.mobilesafari"
 
 
 class WidgetSize(str, Enum):
@@ -34,7 +38,13 @@ class AppItem(BaseModel):
     kind: Literal["app"] = "app"
     bundle_id: str
     display_name: str = ""
+    # Set for a second icon of an app. Also set for a web app or web clip, which a write can move but not create.
+    item_id: str | None = None
     raw: dict[str, Any] | None = None
+
+    @property
+    def key(self) -> str:
+        return self.item_id or self.bundle_id
 
 
 class WidgetItem(BaseModel):
@@ -42,6 +52,7 @@ class WidgetItem(BaseModel):
     display_name: str
     size: WidgetSize = WidgetSize.SMALL
     bundle_id: str | None = None
+    app_id: str | None = None  # The app that owns it. A stack from several apps has none.
     unique_identifier: str | None = None
     raw: dict[str, Any] | None = None
 
@@ -81,13 +92,23 @@ class LayoutState(BaseModel):
 
 
 def is_raw_folder(item: Any) -> bool:
-    return isinstance(item, dict) and "iconLists" in item and not is_raw_widget(item)
+    """Widgets and second app icons also have an iconLists key, so that key alone does not make a folder."""
+    if not isinstance(item, dict) or is_raw_widget(item):
+        return False
+    return "folder" in (item.get("listType"), item.get("iconType")) or (
+        "iconLists" in item and not item.get("bundleIdentifier") and not item.get("displayIdentifier")
+    )
 
 
 def is_raw_widget(item: Any) -> bool:
     if not isinstance(item, dict):
         return False
-    return item.get("iconType") == "custom" or "elements" in item or "widgetIdentifier" in item
+    return item.get("iconType") == "custom" or any(key in item for key in ("elements", "elementType", "widgetIdentifier"))
+
+
+def app_name(meta: dict[str, Any], fallback: str) -> str:
+    """Some names start with an invisible text direction mark, which breaks sorting."""
+    return str(meta.get("CFBundleDisplayName") or meta.get("CFBundleName") or fallback).strip("\u200e\u200f ")
 
 
 def truncate_dates_to_seconds(obj: Any) -> Any:
@@ -115,13 +136,16 @@ def _raw_to_item(raw: Any, names: dict[str, str] | None = None) -> GridItem:
     if isinstance(raw, str):
         return AppItem(bundle_id=raw, display_name=names.get(raw, raw))
     if is_raw_widget(raw):
-        uid = raw.get("uniqueIdentifier") or raw.get("userSelectedElementIdentifier")
+        # The selected element changes when the user swipes through a Smart Stack.
+        uid = raw.get("uniqueIdentifier") or raw.get("displayIdentifier") or raw.get("userSelectedElementIdentifier")
         bid = raw.get("bundleIdentifier") or raw.get("widgetIdentifier")
-        dname = raw.get("displayName") or bid or "Widget"
+        owners = {part.get("containerBundleIdentifier"): None for part in raw.get("elements") or [raw] if isinstance(part, dict)}
+        dname = raw.get("displayName") or " + ".join(filter(None, map(names.get, owners))) or bid or "Widget"
         return WidgetItem(
             display_name=str(dname),
             size=_parse_widget_size(raw),
             bundle_id=str(bid) if bid else None,
+            app_id=next(iter(owners)) if len(owners) == 1 else None,
             unique_identifier=str(uid) if uid else None,
             raw=dict(raw),
         )
@@ -137,8 +161,15 @@ def _raw_to_item(raw: Any, names: dict[str, str] | None = None) -> GridItem:
             pages.append([a for a in apps if isinstance(a, AppItem)])
         return FolderItem(display_name=dname, pages=pages, raw=dict(raw))
     bid = str(raw.get("bundleIdentifier") or raw.get("displayIdentifier") or "")
-    dname = str(raw.get("displayName") or names.get(bid, bid))
-    return AppItem(bundle_id=bid, display_name=dname, raw=dict(raw))
+    own_id = str(raw.get("displayIdentifier") or bid)
+    dname = app_name({"CFBundleDisplayName": raw.get("displayName")}, names.get(bid, bid))
+    # An offloaded app also has no bundle ID, but it is in the list of installed apps.
+    if own_id == bid and "webClipURL" not in raw and (raw.get("bundleIdentifier") or not names or bid in names):
+        return AppItem(bundle_id=bid, display_name=dname, raw=dict(raw))
+    if "webClipURL" in raw or raw.get("displayName") or bid == SAFARI:
+        # A web app carries its browser's bundle ID, but it is not a second icon of the browser.
+        bid, dname = own_id, dname if raw.get("displayName") else "Web app"
+    return AppItem(bundle_id=bid, display_name=dname, item_id=own_id, raw=dict(raw))
 
 
 def from_icon_state(
@@ -146,10 +177,7 @@ def from_icon_state(
     installed_apps: dict[str, dict[str, Any]] | None = None,
 ) -> LayoutState:
     """Convert SpringBoard getIconState (list or root-archive dict) into LayoutState."""
-    names = {
-        b: str(meta.get("CFBundleDisplayName") or meta.get("CFBundleName") or b)
-        for b, meta in (installed_apps or {}).items()
-    }
+    names = {b: app_name(meta, b) for b, meta in (installed_apps or {}).items()}
     if isinstance(raw_state, dict) and "iconLists" in raw_state:
         dock_raw = raw_state.get("buttonBar", [])
         pages_raw = raw_state.get("iconLists", [])
@@ -172,110 +200,165 @@ def from_icon_state(
     return LayoutState()
 
 
-def placed_bundle_ids(state: LayoutState) -> set[str]:
-    placed: set[str] = set()
-    for item in state.dock:
+def app_icons(state: LayoutState) -> Iterator[AppItem]:
+    """Every app icon in reading order, including those in folders."""
+    for item in (item for row in [state.dock, *state.pages] for item in row):
         if isinstance(item, AppItem):
-            placed.add(item.bundle_id)
+            yield item
         elif isinstance(item, FolderItem):
-            placed.update(a.bundle_id for a in item.all_apps)
-    for page in state.pages:
-        for item in page:
-            if isinstance(item, AppItem):
-                placed.add(item.bundle_id)
-            elif isinstance(item, FolderItem):
-                placed.update(a.bundle_id for a in item.all_apps)
-    return placed
+            yield from item.all_apps
+
+
+def placed_bundle_ids(state: LayoutState) -> set[str]:
+    """Apps whose main icon is on the Home Screen. A second icon does not count: the main one can be in App Library."""
+    return {icon.bundle_id for icon in app_icons(state) if not icon.item_id}
 
 
 def can_place(bundle_id: str, installed_apps: dict[str, dict[str, Any]]) -> bool:
     meta = installed_apps.get(bundle_id)
-    return meta is not None and bundle_id not in NEVER_ON_HOME_SCREEN and "hidden" not in (meta.get("SBAppTags") or [])
+    return (
+        meta is not None and bundle_id not in NEVER_ON_HOME_SCREEN and "hidden" not in (meta.get("SBAppTags") or [])
+        and not meta.get("IsDemotedApp")  # Offloaded, so tapping it would only start a download.
+    )
 
 
 def pin_apps(page: list[GridItem], first_cell: int) -> dict[str, int]:
     """Fix apps below the cells reserved for widgets. SpringBoard has no known key for a new folder."""
-    return {item.bundle_id: first_cell + i for i, item in enumerate(page) if isinstance(item, AppItem)} if first_cell else {}
+    return {item.key: first_cell + i for i, item in enumerate(page) if isinstance(item, AppItem)} if first_cell else {}
+
+
+def widget_key(item: WidgetItem) -> tuple[str | None, str | None, WidgetSize]:
+    return item.unique_identifier, item.bundle_id, item.size
 
 
 class LayoutChanges(BaseModel):
     """Readable difference between the iPhone's current layout and a target layout."""
 
     moves: list[str] = Field(default_factory=list)
+    renumbered: list[str] = Field(default_factory=list)
     to_app_library: list[str] = Field(default_factory=list)
+    duplicates: list[str] = Field(default_factory=list)
     removed_folders: list[str] = Field(default_factory=list)
     unavailable: list[str] = Field(default_factory=list)
 
     def lines(self) -> list[str]:
-        out = list(self.moves)
+        out = []
         for label, names in (
             ("Moves to App Library", self.to_app_library),
+            ("Duplicate icons removed", self.duplicates),
             ("Folders removed", self.removed_folders),
             ("Skipped, not available on this iPhone", self.unavailable),
         ):
             if names:
                 out.append(f"{label} ({len(names)}): {', '.join(names)}")
-        return out or ["No apps change place."]
+        if self.renumbered:
+            out += self.renumbered
+        return out + self.moves or ["No apps change place."]
 
 
 def layout_changes(before: LayoutState, after: LayoutState, unavailable: list[str] | None = None) -> LayoutChanges:
-    def locate(state: LayoutState) -> tuple[dict[str, tuple[str, str]], set[str]]:
-        places: dict[str, tuple[str, str]] = {}
+    def locate(state: LayoutState) -> tuple[dict[Any, tuple[str, int, str]], set[str]]:
+        """Name, page (0 is the Dock) and folder of each item, and the folder names."""
+        places: dict[Any, tuple[str, int, str]] = {}
         folders: set[str] = set()
-        for where, row in [("Dock", state.dock), *((f"Page {i + 1}", page) for i, page in enumerate(state.pages))]:
+        for number, row in enumerate([state.dock, *state.pages]):
             for item in row:
                 if isinstance(item, AppItem):
-                    places[item.bundle_id] = (item.display_name or item.bundle_id, where)
+                    places[item.key] = (item.display_name or item.bundle_id, number, "")
+                elif isinstance(item, WidgetItem):
+                    places[widget_key(item)] = (f"{item.display_name} widget", number, "")
                 elif isinstance(item, FolderItem):
                     folders.add(item.display_name)
                     for app in item.all_apps:
-                        places[app.bundle_id] = (app.display_name or app.bundle_id, f"{item.display_name} folder, {where}")
+                        places[app.key] = (app.display_name or app.bundle_id, number, f"{item.display_name} folder, ")
         return places, folders
 
     old, old_folders = locate(before)
     new, new_folders = locate(after)
+    # The page that keeps most items of an old page is that page, even if a new page before it changes its number.
+    came_from = {0: 0, 1: 1}
+    for (now, was), _ in Counter((place[1], old[key][1]) for key, place in new.items() if key in old).most_common():
+        if now > 1 and was > 1 and now not in came_from and was not in came_from.values():
+            came_from[now] = was
+
+    runs: list[list[int]] = []
+    for now, was in sorted(came_from.items()):
+        if runs and runs[-1][1] == was - 1 and runs[-1][2] == now - was:
+            runs[-1][1] = was
+        else:
+            runs.append([was, was, now - was])
+
+    def label(place: tuple[str, int, str], page: str = "Page") -> str:
+        return place[2] + (f"{page} {place[1]}" if place[1] else "Dock")
+
+    shown = {icon.bundle_id for icon in app_icons(after)}
+    gone = sorted(((place[0], key in shown) for key, place in old.items() if key not in new), key=lambda item: item[0].casefold())
     return LayoutChanges(
         moves=[
-            f"{name}: {old[bid][1] if bid in old else 'App Library'} -> {where}"
-            for bid, (name, where) in new.items() if bid not in old or old[bid][1] != where
+            f"{place[0]}: {label(old[key]) if key in old else 'App Library'} -> {label(place, 'Page' if place[1] in came_from else 'new Page')}"
+            for key, place in new.items() if key not in old or old[key][1:] != (came_from.get(place[1]), place[2])
         ],
-        to_app_library=sorted((name for bid, (name, _) in old.items() if bid not in new), key=str.casefold),
+        renumbered=[
+            f"Page {a} becomes Page {a + by}" if a == b else f"Pages {a} to {b} become Pages {a + by} to {b + by}"
+            for a, b, by in runs if by
+        ],
+        to_app_library=list(dict.fromkeys(name for name, elsewhere in gone if not elsewhere)),
+        duplicates=[name for name, elsewhere in gone if elsewhere],
         removed_folders=sorted(old_folders - new_folders, key=str.casefold),
         unavailable=unavailable or [],
     )
 
 
-def preserve_widgets(target: LayoutState, before: LayoutState) -> LayoutState:
-    """Keep configured widgets on trailing pages instead of dropping them during a bulk write."""
-    existing = [item for page in target.pages for item in page if isinstance(item, WidgetItem)]
-    preserved: list[list[GridItem]] = []
-    for page in before.pages:
-        widgets: list[GridItem] = []
-        for item in page:
-            if not isinstance(item, WidgetItem):
-                continue
-            if item in existing:
-                existing.remove(item)
-            else:
-                widgets.append(item)
-        if widgets:
-            preserved.append(widgets)
-    return target.model_copy(update={"pages": target.pages + preserved})
+def preserve_items(target: LayoutState, before: LayoutState) -> LayoutState:
+    """Give the target's items the phone's own data, and keep widgets it does not name on trailing pages."""
+    left = [[item for item in page if isinstance(item, WidgetItem)] for page in before.pages]
+    apps = {icon.key: icon.raw for icon in app_icons(before)}
+
+    def from_phone(item: GridItem) -> GridItem:
+        if isinstance(item, AppItem):
+            return item.model_copy(update={"raw": apps.get(item.key)})
+        if isinstance(item, FolderItem):
+            return item.model_copy(update={"pages": [[from_phone(app) for app in page] for page in item.pages]})
+        for page in left:
+            for i, widget in enumerate(page):
+                if widget_key(widget) == widget_key(item):
+                    return page.pop(i)
+        return item
+
+    dock, *pages = [[from_phone(item) for item in row] for row in [target.dock, *target.pages]]
+    return target.model_copy(update={"dock": dock, "pages": pages + [page for page in left if page]})
+
+
+def positions(state: LayoutState, widget: Callable[[WidgetItem], Any] = widget_key) -> list[list[Any]]:
+    """What is where, ignoring display metadata from the phone."""
+    def position(item: GridItem) -> Any:
+        if isinstance(item, AppItem):
+            return item.key
+        if isinstance(item, FolderItem):
+            return "folder", item.display_name, [[app.key for app in page] for page in item.pages]
+        return "widget", widget(item)
+
+    return [[position(item) for item in row] for row in [state.dock, *state.pages]]
+
+
+def fingerprint(state: LayoutState) -> str:
+    return hashlib.sha256(repr(positions(state)).encode()).hexdigest()
 
 
 def layout_matches(expected: LayoutState, actual: LayoutState) -> bool:
-    """Compare positions and folder membership, ignoring device-supplied display metadata."""
-    def position(item: GridItem):
-        if isinstance(item, AppItem):
-            return item.bundle_id
-        if isinstance(item, FolderItem):
-            return (item.display_name, [[app.bundle_id for app in page] for page in item.pages])
-        return ("widget", item.bundle_id, item.size)
+    """Compare a layout with one read back.
 
-    def signature(state: LayoutState):
-        return [[position(item) for item in row] for row in [state.dock, *state.pages]]
+    iOS can give a widget a new ID, move it to fill a gap on its page, or show a web clip it did not report before.
+    """
+    known = {icon.key for icon in app_icons(expected)}
+    new_clips = {icon.key for icon in app_icons(actual) if "webClipURL" in (icon.raw or {})} - known
 
-    return signature(expected) == signature(actual)
+    def settled(state: LayoutState) -> list[Any]:
+        rows = positions(state, lambda item: (item.bundle_id or "", item.size.value))
+        rows = [([x for x in row if x[0] != "widget" and not (isinstance(x, str) and x in new_clips)], sorted(x for x in row if x[0] == "widget")) for row in rows]
+        return rows[:1] + [row for row in rows[1:] if any(row)]
+
+    return settled(expected) == settled(actual)
 
 
 def library_from_installed(state: LayoutState, installed_apps: dict[str, dict[str, Any]]) -> list[AppItem]:
@@ -284,19 +367,18 @@ def library_from_installed(state: LayoutState, installed_apps: dict[str, dict[st
     out: list[AppItem] = []
     for bid, meta in sorted(
         installed_apps.items(),
-        key=lambda kv: str(kv[1].get("CFBundleDisplayName") or kv[0]).lower(),
+        key=lambda kv: app_name(kv[1], kv[0]).lower(),
     ):
         tags = meta.get("SBAppTags") or []
         if bid in placed or bid in NEVER_ON_HOME_SCREEN or "hidden" in tags:
             continue
-        name = str(meta.get("CFBundleDisplayName") or meta.get("CFBundleName") or bid)
-        out.append(AppItem(bundle_id=bid, display_name=name))
+        out.append(AppItem(bundle_id=bid, display_name=app_name(meta, bid)))
     return out
 
 
 def _item_to_modern(item: GridItem) -> Any:
     if isinstance(item, AppItem):
-        return item.bundle_id
+        return truncate_dates_to_seconds(item.raw or {"bundleIdentifier": item.bundle_id, "displayIdentifier": item.key})
     if isinstance(item, WidgetItem):
         if item.raw:
             out = {k: v for k, v in item.raw.items() if k != "iconLists"}
@@ -313,9 +395,10 @@ def _item_to_modern(item: GridItem) -> Any:
             "new widgets must be created via the Mirroring pass, not setIconState."
         )
     if isinstance(item, FolderItem):
-        base = {k: v for k, v in (item.raw or {}).items() if k != "iconLists"}
-        base["displayName"] = item.display_name
-        icon_lists = [[a.bundle_id for a in p] for p in item.pages if p]
+        base = {k: v for k, v in (item.raw or {}).items() if k not in ("iconLists", "iconType")}
+        # iOS 27 drops a folder that is not marked this way, without an error.
+        base |= {"displayName": item.display_name, "listType": "folder"}
+        icon_lists = [[_item_to_modern(a) for a in p] for p in item.pages if p]
         base["iconLists"] = icon_lists
         if "listUniqueIdentifiers" in base:
             ids = list(base["listUniqueIdentifiers"])
@@ -361,6 +444,28 @@ def to_root_archive(
     return truncate_dates_to_seconds(archive)
 
 
+def restorable(backup: LayoutState, current: LayoutState, installed_apps: dict[str, dict[str, Any]]) -> LayoutState:
+    """The saved layout without apps deleted since. A web clip cannot be created again or moved to App Library, so today's stay."""
+    clips = {icon.key: icon for icon in app_icons(current) if icon.item_id == icon.bundle_id}
+
+    def keep(row: list[Any]) -> list[Any]:
+        out = []
+        for item in row:
+            if isinstance(item, AppItem):
+                out += [item] if (item.key in clips if item.item_id == item.bundle_id else item.bundle_id in installed_apps) else []
+            elif isinstance(item, FolderItem):
+                if pages := [page for page in map(keep, item.pages) if page]:
+                    out.append(item.model_copy(update={"pages": pages}))
+            else:
+                out.append(item)
+        return out
+
+    dock, *pages = [keep(row) for row in [backup.dock, *backup.pages]]
+    named = {icon.key for icon in app_icons(backup)}
+    added = [icon for key, icon in clips.items() if key not in named]
+    return backup.model_copy(update={"dock": dock, "pages": [page for page in [*pages, added] if page]})
+
+
 def validate_layout(
     state: LayoutState,
     expected_bundles: set[str] | None = None,
@@ -372,6 +477,8 @@ def validate_layout(
     errors: list[str] = []
     if len(state.dock) > max_dock:
         errors.append(f"Dock has {len(state.dock)} items (max {max_dock}).")
+    if len(state.pages) > MAX_PAGES:
+        errors.append(f"The layout needs {len(state.pages)} pages, but an iPhone has {MAX_PAGES}. Move some apps to App Library first.")
 
     seen_apps: set[str] = set()
 
@@ -385,13 +492,13 @@ def validate_layout(
 
     for item in state.dock:
         if isinstance(item, AppItem):
-            _register_app(item.bundle_id, "Dock")
+            _register_app(item.key, "Dock")
         elif isinstance(item, FolderItem):
             for pi, fp in enumerate(item.pages):
                 if len(fp) > folder_page_capacity:
                     errors.append(f"Dock folder '{item.display_name}' page {pi+1} has {len(fp)} apps (max {folder_page_capacity}).")
                 for a in fp:
-                    _register_app(a.bundle_id, f"Dock folder '{item.display_name}'")
+                    _register_app(a.key, f"Dock folder '{item.display_name}'")
 
     for p_idx, page in enumerate(state.pages):
         used_slots = 0
@@ -400,7 +507,7 @@ def validate_layout(
                 used_slots += item.size.slot_cost
             elif isinstance(item, AppItem):
                 used_slots += 1
-                _register_app(item.bundle_id, f"Page {p_idx+1}")
+                _register_app(item.key, f"Page {p_idx+1}")
             elif isinstance(item, FolderItem):
                 used_slots += 1
                 if not item.all_apps:
@@ -409,7 +516,7 @@ def validate_layout(
                     if len(fp) > folder_page_capacity:
                         errors.append(f"Folder '{item.display_name}' page {fi+1} has {len(fp)} apps (max {folder_page_capacity}).")
                     for a in fp:
-                        _register_app(a.bundle_id, f"Folder '{item.display_name}' on Page {p_idx+1}")
+                        _register_app(a.key, f"Folder '{item.display_name}' on Page {p_idx+1}")
         if used_slots > page_capacity:
             errors.append(f"Page {p_idx+1} uses {used_slots} slots (max {page_capacity}).")
 

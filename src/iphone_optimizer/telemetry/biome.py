@@ -69,6 +69,7 @@ BUNDLE_FRIENDLY_NAMES: dict[str, str] = {
     "com.whoop.ios": "WHOOP",
     "com.lyft.bike": "Bay Wheels",
     "com.motivateco.baywheels": "Bay Wheels",
+    "com.motivateco.gobike": "Lyft Bike",
     "com.ubercab.UberClient": "Uber",
     "com.ubercab.UberEats": "Uber Eats",
     "com.doordash.driver": "DoorDash",
@@ -113,6 +114,32 @@ BUNDLE_FRIENDLY_NAMES: dict[str, str] = {
     "com.duolingo.DuolingoMobile": "Duolingo",
     "com.strava.stravaride": "Strava",
     "notion.id": "Notion",
+    "com.apple.Fitness": "Fitness",
+    "com.apple.Health": "Health",
+    "com.apple.shortcuts": "Shortcuts",
+    "com.apple.podcasts": "Podcasts",
+    "com.apple.Translate": "Translate",
+    "com.apple.stocks": "Stocks",
+    "com.apple.tips": "Tips",
+    "com.apple.calculator": "Calculator",
+    "com.apple.freeform": "Freeform",
+    "com.apple.Home": "Home",
+    "com.apple.news": "News",
+    "com.apple.compass": "Compass",
+    "com.apple.measure": "Measure",
+    "com.apple.Magnifier": "Magnifier",
+    "com.apple.journal": "Journal",
+    "com.apple.Passwords": "Passwords",
+    "com.apple.Keynote": "Keynote",
+    "com.apple.Numbers": "Numbers",
+    "com.apple.Pages": "Pages",
+    "com.apple.iMovie": "iMovie",
+    "com.apple.mobilegarageband": "GarageBand",
+    "com.apple.store.Jolly": "Apple Store",
+    "com.apple.TestFlight": "TestFlight",
+    "com.apple.games": "Games",
+    "com.apple.Preview": "Preview",
+    "com.apple.supportapp": "Support",
 }
 
 
@@ -143,6 +170,13 @@ SURFACE_FRICTION_COST: dict[LaunchSurface, float] = {
     LaunchSurface.APP_LIBRARY_SEARCH: 5.0,
     LaunchSurface.OTHER: 1.5,
 }
+
+
+# Launches where someone went to find the app. Notifications, widgets, the app switcher and other apps open it without that.
+ICON_SURFACES = (
+    LaunchSurface.HOMESCREEN, LaunchSurface.APP_LIBRARY_CATEGORY, LaunchSurface.APP_LIBRARY_SUGGESTED,
+    LaunchSurface.APP_LIBRARY_RECENTS, LaunchSurface.APP_LIBRARY_SEARCH, LaunchSurface.SPOTLIGHT,
+)
 
 
 @lru_cache(maxsize=256)
@@ -197,6 +231,11 @@ class AppMetrics(BaseModel):
     weekday_skew: float = 1.0
     time_buckets: dict[str, int] = Field(default_factory=dict)
 
+    @property
+    def launches(self) -> int:
+        """Opens from an app icon or a search: the ones a better layout can shorten."""
+        return sum(self.surface_counts.get(s.value, 0) for s in ICON_SURFACES) if self.surface_counts else self.manual_opens
+
 
 class TransitionPair(BaseModel):
     source: str
@@ -232,6 +271,11 @@ class DriftReport(BaseModel):
     before_applib_share: float
     after_applib_share: float
     top_improvements: list[dict[str, float | str]] = Field(default_factory=list)
+
+
+def is_system_screen(bundle_id: str) -> bool:
+    """Screen Time also logs Control Center, Face ID prompts and other parts of iOS that have no icon to place."""
+    return bundle_id.startswith("com.apple.") and bundle_id not in BUNDLE_FRIENDLY_NAMES
 
 
 def friendly_name(bundle_id: str) -> str:

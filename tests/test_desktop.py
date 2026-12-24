@@ -1,4 +1,4 @@
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -23,9 +23,10 @@ async def test_desktop_demo_never_probes_or_writes(monkeypatch, tmp_path):
 
 async def test_desktop_binds_apply_to_reviewed_phone(monkeypatch, tmp_path):
     source = demo_plan().model_copy(update={"device_id": "real-stream"})
-    plan = source.model_dump_json()
     installed = {bid: {} for bid in placed_bundle_ids(source.target_layout) - {"com.apple.Maps"}}
     before = LayoutState(dock=[AppItem(bundle_id="old.app", display_name="Old")], pages=[[AppItem(bundle_id="x", raw={"secret": b"\xff"})]])
+    source.to_library = ["old.app"]
+    plan = source.model_dump_json()
     phone = LockdownDeviceInfo(udid="phone1", device_name="Test phone", connection_type="USB")
     caps = TransportCapabilities(lockdown_devices=[phone], mirror=MirrorHealth(installed=False))
     monkeypatch.setattr(service, "probe_capabilities", AsyncMock(return_value=caps))
@@ -36,7 +37,8 @@ async def test_desktop_binds_apply_to_reviewed_phone(monkeypatch, tmp_path):
     assert review["steps"] and review["followups"]
     # The review drops a deleted app, says so, and returns the exact plan to apply.
     assert "Skipped, not available on this iPhone (1): Maps" in review["changes"]
-    assert "Moves to App Library (2): Old, x" in review["changes"]
+    assert review["changes"][0] == "Moves to App Library (1): Old"  # The largest change is read first.
+    assert "x: Page 1 -> new Page 2" in review["changes"]
     assert "com.apple.Maps" not in placed_bundle_ids(OptimizationPlan.model_validate_json(review["plan"]).target_layout)
     assert "secret" not in review["current"] and "old.app" in review["current"]
     with pytest.raises(RuntimeError, match="No longer available.*Maps"):
@@ -47,7 +49,20 @@ async def test_desktop_binds_apply_to_reviewed_phone(monkeypatch, tmp_path):
     phone.udid = "phone2"
     with pytest.raises(RuntimeError, match="iPhone changed"):
         await handle(request.model_copy(update={"confirmed": True}), tmp_path)
-    assert not list(tmp_path.iterdir())
+    assert [path.name for path in tmp_path.iterdir()] == ["phone.json"], "nothing was backed up or written"
+    assert "secret" not in (tmp_path / "phone.json").read_text()
+
+
+@pytest.mark.parametrize("wifi, error", [(False, None), (True, None), (True, OSError("refused"))])
+async def test_wifi_is_turned_on_only_when_asked_and_never_fails_the_apply(monkeypatch, tmp_path, wifi, error):
+    run = Mock(status=desktop.RunStatus.COMPLETED, manual_followups=[], run_id="run")
+    allow = AsyncMock(side_effect=error)
+    monkeypatch.setattr(desktop, "run_apply", AsyncMock(return_value=(Mock(lockdown_device=None), run)))
+    monkeypatch.setattr(LockdownTransport, "allow_wifi", allow)
+    plan = demo_plan().model_copy(update={"device_id": "real-stream"}).model_dump_json()
+    reply = await handle(Request(action="apply", plan=plan, device="phone1", confirmed=True, wifi=wifi), tmp_path)
+    assert allow.await_count == int(wifi) and reply["backup"] == "run"
+    assert bool(reply["followups"]) == bool(error)
 
 
 async def test_desktop_restore_requires_an_explicit_confirmation(monkeypatch, tmp_path):
@@ -59,10 +74,7 @@ async def test_desktop_restore_requires_an_explicit_confirmation(monkeypatch, tm
     assert await handle(Request(action="backups"), tmp_path) == {"backups": []}
 
 
-async def test_desktop_permission_denial_explains_which_app_to_grant(monkeypatch, tmp_path):
-    def denied(*args, **kwargs):
-        raise PermissionError("Access denied")
-
-    monkeypatch.setattr(desktop, "build_optimization_plan", denied)
-    with pytest.raises(ValueError, match="Full Disk Access for iPhone Optimizer"):
-        await handle(Request(action="analyze"), tmp_path)
+@pytest.mark.parametrize(("found", "state"), [(PermissionError(), "denied"), ([None], "empty")])
+async def test_desktop_reports_missing_access_so_setup_can_continue(monkeypatch, tmp_path, found, state):
+    monkeypatch.setattr(desktop, "discover_iphone_device_dir", Mock(side_effect=found))
+    assert await handle(Request(action="analyze"), tmp_path) == {"access": state}

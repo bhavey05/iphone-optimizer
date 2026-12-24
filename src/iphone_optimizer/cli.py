@@ -245,9 +245,9 @@ def analyze(
 def plan(
     days: int = typer.Option(30, "--days", "-d", min=1, help="Lookback window in days"),
     exclude_dock: list[str] = typer.Option([], "--exclude-dock", help="Bundle IDs to keep out of the Dock"),
-    keep_hidden: list[str] = typer.Option([], "--keep-hidden", help="Extra bundle IDs to keep in App Library"),
+    keep_hidden: list[str] = typer.Option([], "--keep-hidden", help="Bundle IDs to move to App Library"),
     allow: list[str] = typer.Option([], "--allow", help="Bundle IDs to allow on the Home Screen, such as social apps hidden by default"),
-    smart_stacks: int = typer.Option(2, "--smart-stacks", min=0, max=2, help="Maximum 2x2 Smart Stacks at top of Page 1"),
+    smart_stacks: int = typer.Option(0, "--smart-stacks", min=0, max=2, help="New 2x2 widget stacks to leave room for. You add them by hand."),
     out: Optional[Path] = typer.Option(None, "--out", "-o", help="Write plan JSON to file"),
     as_json: bool = typer.Option(False, "--json", help="Emit JSON output"),
 ) -> None:
@@ -270,13 +270,11 @@ def plan(
 
 
 def _show_plan(opt_plan: OptimizationPlan) -> None:
+    impact = opt_plan.impact(opt_plan.target_layout)
     console.print(Panel(Text(opt_plan.ascii_preview), title="Proposed Optimized Page 1"))
     console.print(
-        f"[bold green]Estimated impact:[/bold green] "
-        f"~{opt_plan.estimated_monthly_trips_saved:,} fewer App Library/Search trips/month "
-        f"({opt_plan.estimated_daily_high_friction_saved}/day), "
-        f"daily friction {opt_plan.current_daily_friction} -> {opt_plan.estimated_daily_friction_after} "
-        f"([bold]-{opt_plan.estimated_friction_reduction_pct}%[/bold])."
+        f"[bold green]One tap away:[/bold green] {impact['one_tap_pct']}% of the times you opened an app from its icon or a search. "
+        f"This covers {impact['searches_covered']:,} of your {impact['searches']:,} searches."
     )
     if opt_plan.dock_rationale:
         console.print("[bold]Dock rationale:[/bold] " + " | ".join(opt_plan.dock_rationale))
@@ -293,14 +291,14 @@ def apply(
     days: int = typer.Option(30, "--days", "-d", min=1, help="Lookback window when generating plan on the fly"),
     mode: ExecutionMode = typer.Option(ExecutionMode.AUTO, "--mode", "-m", help="Transport mode: auto|hybrid|mirror|lockdown"),
     exclude_dock: list[str] = typer.Option([], "--exclude-dock", help="Bundle IDs to keep out of the Dock"),
-    keep_hidden: list[str] = typer.Option([], "--keep-hidden", help="Extra bundle IDs to keep in App Library"),
+    keep_hidden: list[str] = typer.Option([], "--keep-hidden", help="Bundle IDs to move to App Library"),
     allow: list[str] = typer.Option([], "--allow", help="Bundle IDs to allow on the Home Screen, such as social apps hidden by default"),
-    smart_stacks: int = typer.Option(2, "--smart-stacks", min=0, max=2, help="Maximum 2x2 Smart Stacks"),
+    smart_stacks: int = typer.Option(0, "--smart-stacks", min=0, max=2, help="New 2x2 widget stacks to leave room for. You add them by hand."),
     confirm: bool = typer.Option(False, "--confirm", help="Execute live on device (default is safe dry-run)"),
 ) -> None:
     """Apply an OptimizationPlan using auto-negotiated Hybrid / Mirroring / Lockdown execution."""
     if plan_file:
-        if exclude_dock or keep_hidden or allow or days != 30 or smart_stacks != 2:
+        if exclude_dock or keep_hidden or allow or days != 30 or smart_stacks:
             raise ValueError("Use planning options with `iphone-opt plan`, not with a saved --plan.")
         opt_plan = OptimizationPlan.model_validate_json(plan_file.read_text())
     else:

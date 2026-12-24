@@ -13,6 +13,7 @@ from iphone_optimizer import service
 from iphone_optimizer.executor.runner import HybridExecutor, RunStatus, StepStatus
 from iphone_optimizer.model.layout import AppItem, LayoutState, SmartStackSpec, WidgetItem
 from iphone_optimizer.optimizer.engine import OptimizationPlan
+from iphone_optimizer.transports import lockdown
 from iphone_optimizer.transports.lockdown import LockdownDeviceInfo, LockdownTransport
 from iphone_optimizer.transports.mirror import HumanActionRequired, MirrorHealth, MirrorTransport, PauseReason
 from iphone_optimizer.transports.negotiator import ExecutionMode, TransportCapabilities, negotiate_transport
@@ -28,11 +29,6 @@ def _sample_plan() -> OptimizationPlan:
     return OptimizationPlan(
         device_id="test-dev",
         target_layout=layout,
-        current_daily_friction=200.0,
-        estimated_daily_friction_after=60.0,
-        estimated_daily_high_friction_saved=50.0,
-        estimated_monthly_trips_saved=1500,
-        estimated_friction_reduction_pct=70.0,
     )
 
 
@@ -172,7 +168,7 @@ async def test_failed_readback_stops_before_mirroring(tmp_path: Path) -> None:
 
 @pytest.mark.asyncio
 async def test_typed_backup_and_restore_are_bound_to_original_device(tmp_path, monkeypatch) -> None:
-    raw = {"iconType": "custom", "displayName": "Calendar", "data": b"\xff\x00", "date": datetime(2026, 1, 1)}
+    raw = {"iconType": "custom", "displayName": "Calendar", "gridSize": "small", "data": b"\xff\x00", "date": datetime(2026, 1, 1)}
     widget = WidgetItem(display_name="Calendar", raw=raw)
     state = LayoutState(pages=[[widget]])
     ld = _FakeLockdown()
@@ -193,7 +189,7 @@ async def test_typed_backup_and_restore_are_bound_to_original_device(tmp_path, m
     monkeypatch.setattr(service, "probe_capabilities", probe)
     monkeypatch.setattr(LockdownTransport, "restore_archive", restore)
     current = LayoutState(dock=[AppItem(bundle_id="com.google.Gmail")])
-    monkeypatch.setattr(LockdownTransport, "read_layout", AsyncMock(return_value=(current, [["com.google.Gmail"]], {})))
+    monkeypatch.setattr(LockdownTransport, "read_layout", AsyncMock(return_value=(current, [["com.google.Gmail"]], {"new.app": {}})))
     preview = await service.run_restore(record.run_id, tmp_path)
     assert preview["dry_run"] and not preview["restored"]
     probe.assert_not_awaited()
@@ -204,7 +200,7 @@ async def test_typed_backup_and_restore_are_bound_to_original_device(tmp_path, m
     caps.lockdown_devices.append(LockdownDeviceInfo(udid="original", connection_type="USB"))
     result = await service.run_restore(record.run_id, tmp_path, confirm=True)
     assert result["restored"]
-    restore.assert_awaited_once_with([[], [raw]])
+    restore.assert_awaited_once_with([[], [raw]], current, {"new.app": {}})
     # The replaced layout is itself restorable.
     safety = tmp_path / "backups" / result["safety_backup"]
     assert plistlib.loads((safety / "raw_icon_state.plist").read_bytes()) == [["com.google.Gmail"]]
@@ -238,12 +234,20 @@ async def test_lockdown_writes_unobserved_apps_to_library_and_detects_wrong_dock
     target = _sample_plan().target_layout
     sb.get_icon_state.return_value = [["com.google.Gmail"], ["com.apple.MobileSMS"]]
     apps = {"com.apple.MobileSMS": {}, "com.google.Gmail": {}, "unused": {}, "hidden": {"SBAppTags": ["hidden"]}}
+    monkeypatch.setattr(lockdown.asyncio, "sleep", AsyncMock())
     result = await ld.apply_layout(target, installed_apps=apps)
     assert sb.set_icon_state.await_args.args[0]["ignored"] == ["unused"]
     assert not result["verified"]
     with pytest.raises(ValueError, match="missing installed apps"):
         await ld.apply_layout(target, installed_apps={"other": {}})
     sb.set_icon_state.assert_awaited_once()
+
+    # A backup is a plain list. Sent like that, iOS puts every App Library app on the pages.
+    saved = [[{"bundleIdentifier": "com.apple.MobileSMS"}], [{"bundleIdentifier": "com.google.Gmail"}]]
+    sb.get_icon_state.return_value = saved
+    assert (await ld.restore_archive(saved, LayoutState(), apps))["restored"]
+    sent = sb.set_icon_state.await_args.args[0]
+    assert (sent["buttonBar"], sent["iconLists"], sent["ignored"]) == (saved[0], saved[1:], ["unused"])
 
 
 def test_mirror_pause_error_classifier() -> None:
@@ -264,7 +268,7 @@ def test_mirror_pause_error_classifier() -> None:
 def test_mirror_does_not_type_into_an_unrecognized_screen(monkeypatch) -> None:
     mirror = MirrorTransport(activate_window=False)
     monkeypatch.setattr(mirror, "press_home", lambda: None)
-    monkeypatch.setattr(mirror, "swipe", lambda *a, **kw: None)
+    monkeypatch.setattr(mirror, "drag_touch", lambda *a, **kw: None)
     monkeypatch.setattr(mirror, "describe_screen", lambda: [("Page 2", 150, 127)])
     monkeypatch.setattr(mirror, "call_tool", lambda *a: pytest.fail("unexpected gesture"))
     with pytest.raises(RuntimeError, match="App Library"):

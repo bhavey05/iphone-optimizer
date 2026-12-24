@@ -1,11 +1,12 @@
-import AppKit
 import SwiftUI
 
 @main
 struct OptimizerApp: App {
+    @StateObject private var catalog = Catalog()
+
     var body: some Scene {
         Window("iPhone Optimizer", id: "layout") {
-            Workspace().preferredColorScheme(.light)
+            Workspace().environmentObject(catalog).preferredColorScheme(.light)
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentMinSize)
@@ -13,113 +14,244 @@ struct OptimizerApp: App {
     }
 }
 
-private enum Screen { case welcome, setup, layout, preferences, review, backups, finished }
-private enum Placement: String, CaseIterable {
-    case automatic = "Automatic"
-    case allow = "Allow on Home"
-    case noDock = "Outside Dock"
-    case library = "App Library"
-}
+private enum Screen: String { case start, access, plan, connect, review, backups, done }
+private enum Place: String, Codable { case dock, page, library }
+private struct Choice: Codable { let id: String, place: Place }
 
 private struct Workspace: View {
-    @State private var screen: Screen = .welcome
+    @EnvironmentObject private var catalog: Catalog
+    @State private var screen: Screen = .start
     @State private var report: Reply?
     @State private var plan: LayoutPlan?
     @State private var review: Reply?
     @State private var backups: [Backup] = []
     @State private var notice: String?
     @State private var busy: String?
-    @State private var confirmation: Request?
+    @State private var updating = false
+    @State private var restoring: Backup?
     @State private var showCurrent = false
-    // Setup asks people to quit and reopen the app, so their choices and place must survive that.
-    @AppStorage("days") private var days = 30
-    @AppStorage("stacks") private var stacks = 2
-    @AppStorage("placement") private var savedPlacement = ""
-    @AppStorage("settingUp") private var settingUp = false
-    @State private var query = ""
+    @State private var page = 0
+    @FocusState private var switching: Bool
+    @State private var access: String?
+    @State private var waitingFor = ""
     @State private var result = ""
+    @State private var undo: String?
+    @State private var finished: LayoutPlan.Layout?
+    @State private var widgetChoices: [String: Bool] = [:]  // Only for the next change. After it, the iPhone has them in place.
+    @State private var wifi = false
+    @State private var wireless = false
+    @State private var triedWireless = false
+    @State private var pairing: Task<Void, Never>?
+    @State private var paired = false
+    @State private var code = ""
+    @State private var pairingNote = ""
+    // macOS may reopen the app when access is granted, so choices and place must survive that.
+    @AppStorage("started") private var started = false
+    @AppStorage("storeIcons") private var storeIcons = true
+    @AppStorage("choices") private var savedChoices = ""
 
     private var isSample: Bool { plan?.sample ?? true }
-    private var previous: Screen { isSample ? .welcome : .layout }
-    private var rendering: Bool { CommandLine.arguments.contains("--render-demo") }
 
-    private var placement: [String: Placement] {
-        get {
-            let saved = (try? JSONDecoder().decode([String: String].self, from: Data(savedPlacement.utf8))) ?? [:]
-            return saved.compactMapValues(Placement.init(rawValue:))
-        }
-        nonmutating set {
-            let kept = newValue.filter { $0.value != .automatic }.mapValues(\.rawValue)
-            savedPlacement = (try? JSONEncoder().encode(kept)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
-        }
-    }
-
-    private func apps(_ choice: Placement) -> [String] {
-        placement.filter { $0.value == choice }.map(\.key).sorted()
+    private var choices: [Choice] {
+        get { (try? JSONDecoder().decode([Choice].self, from: Data(savedChoices.utf8))) ?? [] }
+        nonmutating set { savedChoices = (try? JSONEncoder().encode(newValue)).flatMap { String(data: $0, encoding: .utf8) } ?? "" }
     }
 
     private func show(_ next: Screen) {
         notice = nil
+        if screen != next { Journey.reached(next.rawValue); page = 0 }
+        if next != .connect { setWireless(false); paired = false }
         screen = next
-        if next == .setup { settingUp = true }
     }
 
-    private func run(_ request: Request, status: String) {
-        guard busy == nil else { return }
-        busy = status
-        notice = nil
+    private func click(_ action: @escaping () -> Void) -> () -> Void {
+        { Journey.click(); action() }
+    }
+
+    // MARK: Engine
+
+    private func analysis() -> Request {
+        func apps(_ place: Place) -> [String] { choices.filter { $0.place == place }.map(\.id) }
+        return Request(action: "analyze", hidden: apps(.library), dock: Array(apps(.dock).suffix(4)), page: apps(.page), widgets: widgetChoices)
+    }
+
+    /// Returns false while macOS or Screen Time still has to be set up.
+    @MainActor private func analyze() async throws -> Bool {
+        let reply = try await Engine.send(analysis())
+        access = reply.access
+        guard reply.access == "ready" else { return false }
+        let layout = try reply.layout()
+        report = reply
+        plan = layout
+        if screen == .review, let fitted = reply.fitted {
+            // The iPhone was read for this review, and applying stops if it has changed since.
+            review?.plan = fitted
+            review?.changes = reply.changes
+            review?.oneTap = reply.oneTap
+            review?.searchesCovered = reply.searchesCovered
+        } else {
+            review = nil
+        }
+        catalog.trust(reply.apps ?? [])
+        if reply.fitted != nil { catalog.usePhone([:], layout: layout.targetLayout) }
+        catalog.restore(layout.targetLayout.iconIds)
+        if storeIcons {
+            let ids = layout.targetLayout.iconIds + suggestions.map(\.id)
+            Task { await catalog.load(ids) }
+        }
+        return true
+    }
+
+    private func start() {
+        started = true
+        busy = "Reading your app history..."
         Task { @MainActor in
             defer { busy = nil }
             do {
-                let reply = try await Engine.send(request)
-                switch request.action {
-                case "demo", "analyze":
-                    let layout = try reply.layout()
-                    report = reply
-                    plan = layout
-                    review = nil
-                    if !layout.sample { settingUp = false }
-                    show(!layout.sample ? .layout : settingUp && !rendering ? .setup : .welcome)
-                    if request.action == "demo" && rendering {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                            guard let view = NSApp.windows.first(where: { $0.isVisible && $0.canBecomeMain })?.contentView,
-                                  let image = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { exit(1) }
-                            view.cacheDisplay(in: view.bounds, to: image)
-                            guard let png = image.representation(using: .png, properties: [:]) else { exit(1) }
-                            FileHandle.standardOutput.write(png)
-                            exit(0)
-                        }
-                    }
-                case "review":
-                    review = reply
-                    showCurrent = false
-                    show(.review)
-                case "backups":
-                    backups = reply.backups ?? []
-                    show(.backups)
-                case "apply", "restore":
-                    result = ([reply.message ?? ""] + (reply.followups ?? [])).joined(separator: "\n\n")
-                    review = nil
-                    show(.finished)
-                default: break
-                }
+                if try await analyze() { return show(.plan) }
+                await loadSample()
+                show(.access)
             } catch {
-                if rendering { exit(1) }
-                if request.action == "apply" { screen = .layout }
+                await loadSample()
+                show(.start)
                 notice = error.localizedDescription
             }
         }
     }
 
-    private func analyze() {
-        run(Request(action: "analyze", days: days, stacks: stacks,
-                    exclude: apps(.noDock), hidden: apps(.library), allow: apps(.allow)),
-            status: "Reading synced app launches on this Mac...")
+    @MainActor private func loadSample() async {
+        guard plan == nil else { return }
+        do { plan = try await Engine.send(Request(action: "demo", stacks: 2)).layout() } catch { notice = error.localizedDescription }
+    }
+
+    /// Setup and connection pages watch for the change they asked for, then continue without another click.
+    @MainActor private func watch() async {
+        while (screen == .access || screen == .connect) && !Task.isCancelled {
+            if screen == .access {
+                let ready = (try? await analyze()) ?? false
+                if Task.isCancelled { return }
+                if ready {
+                    NSApp.activate(ignoringOtherApps: true)
+                    return show(.plan)
+                }
+            } else {
+                do {
+                    let reply = try await Engine.send(Request(action: "review", plan: report?.plan))
+                    if Task.isCancelled { return }
+                    let current = reply.currentLayout(), target = try reply.layout().targetLayout
+                    catalog.usePhone(reply.icons ?? [:], layout: current)
+                    catalog.usePhone([:], layout: target)
+                    if storeIcons { Task { await catalog.load((current?.iconIds ?? []) + target.iconIds) } }
+                    review = reply
+                    showCurrent = false
+                    return show(.review)
+                } catch {
+                    if Task.isCancelled { return }
+                    waitingFor = error.localizedDescription
+                    if wireless { pair() }
+                }
+            }
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+        }
+    }
+
+    /// Pairing runs only while the Wi-Fi section is open. It makes this Mac visible to iPhones on the network.
+    private func setWireless(_ open: Bool) {
+        wireless = open
+        pairing?.cancel()
+        pairing = nil
+        code = ""
+        pairingNote = ""
+        guard open else { return }
+        if !triedWireless { Journey.reached("wireless") }
+        triedWireless = true
+        pair()
+    }
+
+    /// A phone that is already paired never needs this.
+    private func pair() {
+        guard pairing == nil, !paired else { return }
+        pairing = Task { @MainActor in
+            do {
+                _ = try await Engine.send(Request(action: "pair")) { update in
+                    guard !Task.isCancelled else { return }
+                    code = update.code ?? ""
+                    pairingNote = update.message ?? ""
+                    if update.device != nil {
+                        paired = true
+                        waitingFor = ""
+                        Journey.reached("paired")
+                    }
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                pairingNote = error.localizedDescription
+                pairing = nil  // watch() starts a new wait.
+            }
+        }
+    }
+
+    private func move(_ id: String, to place: Place?) {
+        Journey.click()
+        choices = choices.filter { $0.id != id } + (place.map { [Choice(id: id, place: $0)] } ?? [])
+        refresh()
+    }
+
+    private func refresh() {
+        updating = true
+        notice = nil
+        let asked = (savedChoices, widgetChoices)
+        Task { @MainActor in
+            do { if try await !analyze() { show(.access) } } catch { notice = error.localizedDescription }
+            // Another edit arrived while this one was being planned.
+            if asked != (savedChoices, widgetChoices) { refresh() } else { updating = false }
+            if screen == .review && review == nil { show(.connect) }
+        }
+    }
+
+    private func change(_ request: Request) {
+        busy = "Keep your iPhone connected..."
+        Task { @MainActor in
+            defer { busy = nil }
+            do {
+                let reply = try await Engine.send(request)
+                result = ([reply.message ?? ""] + (reply.followups ?? [])).joined(separator: "\n\n")
+                undo = reply.backup
+                review = nil
+                finished = reply.currentLayout()
+                widgetChoices = [:]
+                show(.done)
+                _ = try? await analyze()
+            } catch {
+                if request.action == "apply" { show(.plan) }
+                notice = error.localizedDescription
+                Journey.reached("error")
+            }
+        }
     }
 
     private func loadBackups() {
-        run(Request(action: "backups"), status: "Reading local backups...")
+        Task { @MainActor in
+            do {
+                backups = try await Engine.send(Request(action: "backups")).backups ?? []
+                show(.backups)
+            } catch { notice = error.localizedDescription }
+        }
     }
+
+    private func reopen() {
+        let settings = NSWorkspace.OpenConfiguration()
+        settings.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: settings) { app, _ in
+            if app != nil { DispatchQueue.main.async { NSApp.terminate(nil) } }
+        }
+    }
+
+    private func settings(_ pane: String) {
+        if let url = URL(string: "x-apple.systempreferences:" + pane) { NSWorkspace.shared.open(url) }
+    }
+
+    // MARK: Layout
 
     var body: some View {
         VStack(spacing: 0) {
@@ -127,44 +259,14 @@ private struct Workspace: View {
                 Image.bundled("Brand").resizable().frame(width: 29, height: 29)
                 Text("iPhone Optimizer").font(.system(size: 16, weight: .bold, design: .rounded))
                 Spacer()
-                if screen == .backups {
-                    Button("Back to layout") { show(previous) }
-                } else {
-                    Button(action: loadBackups) { Label("Backups", systemImage: "clock.arrow.circlepath") }
+                if screen != .backups {
+                    Button(action: click(loadBackups)) { Label("Backups", systemImage: "clock.arrow.circlepath") }
                 }
             }
             .padding(.leading, 80).padding(.trailing, 24).frame(height: 62)
             Divider()
             HStack(spacing: 0) {
-                ZStack {
-                    LinearGradient(colors: [Color(hex: 0xd4f3ec), Color(hex: 0xf5f4df)],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing)
-                    ForEach([345, 430, 515], id: \.self) { size in
-                        Circle().stroke(.white.opacity(0.68), lineWidth: 1.5)
-                            .frame(width: CGFloat(size), height: CGFloat(size))
-                    }
-                    if let plan {
-                        VStack(spacing: 21) {
-                            let current = screen == .review ? review?.currentLayout() : nil
-                            let proposed = screen == .review ? (try? review?.layout())?.targetLayout : nil
-                            if showCurrent, let current {
-                                PhonePreview(layout: current)
-                            } else {
-                                PhonePreview(layout: proposed ?? plan.targetLayout, sample: isSample)
-                            }
-                            if current != nil {
-                                Picker("Preview", selection: $showCurrent) {
-                                    Text("Page 1 now").tag(true)
-                                    Text("After").tag(false)
-                                }.pickerStyle(.segmented).labelsHidden().frame(width: 200)
-                            } else {
-                                Label(isSample ? "Sample layout" : "Proposed Home Screen",
-                                      systemImage: isSample ? "sparkles" : "iphone")
-                                    .font(.system(size: 12, weight: .semibold)).foregroundColor(.ocean)
-                            }
-                        }
-                    } else { ProgressView() }
-                }.frame(width: 380).clipped()
+                preview.frame(width: 380).clipped()
                 GeometryReader { region in
                     ScrollView {
                         VStack(alignment: .leading, spacing: 19) {
@@ -178,12 +280,11 @@ private struct Workspace: View {
                         .frame(maxWidth: 530, alignment: .leading)
                         .padding(.horizontal, 40).padding(.vertical, 26)
                         .frame(maxWidth: .infinity, minHeight: region.size.height)
-                    }.id("\(screen)-\(notice ?? "")")
+                    }.id(screen)
                 }
             }
         }
         .disabled(busy != nil)
-        .allowsHitTesting(!rendering)
         .ignoresSafeArea(.container, edges: .top)
         .background(.white)
         .foregroundColor(.ink)
@@ -191,130 +292,209 @@ private struct Workspace: View {
         .frame(minWidth: 858, minHeight: 680)
         .overlay {
             if let busy {
-                ZStack {
-                    Color.white.opacity(0.76)
-                    VStack(spacing: 12) { ProgressView(); Text(busy).font(.headline) }
-                        .padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                VStack(spacing: 12) { ProgressView(); Text(busy).font(.headline) }
+                    .padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+            }
+        }
+        .task(id: screen) { await watch() }
+        .onAppear {
+            Journey.reached("opened")
+            if started { start() } else { Task { await loadSample() } }
+        }
+        .alert("Restore this layout?", isPresented: Binding(get: { restoring != nil }, set: { if !$0 { restoring = nil } }),
+               presenting: restoring) { backup in
+            Button("Cancel", role: .cancel) {}
+            Button("Restore layout", role: .destructive, action: click {
+                change(Request(action: "restore", backup: backup.id, confirmed: true))
+            })
+        } message: { backup in
+            Text("The layout from \(backup.title) replaces the current one on its original iPhone. The current layout is saved in Backups first.")
+        }
+    }
+
+    private var preview: some View {
+        ZStack {
+            LinearGradient(colors: [Color(hex: 0xd4f3ec), Color(hex: 0xf5f4df)], startPoint: .topLeading, endPoint: .bottomTrailing)
+            if let plan {
+                VStack(spacing: 21) {
+                    let current = screen == .review ? review?.currentLayout() : nil
+                    let proposed = (screen == .review ? (try? review?.layout())?.targetLayout : screen == .done ? finished : nil) ?? plan.targetLayout
+                    let layout = showCurrent ? current ?? proposed : proposed
+                    let count = layout.pages.count
+                    let shown = max(0, min(page, count - 1))
+                    PhonePreview(layout: layout, page: shown, sample: isSample, editor: screen == .plan ? editor : nil)
+                        .animation(.easeInOut(duration: 0.25), value: plan.targetLayout.placed.map(\.id))
+                    HStack(spacing: 6) {
+                        if current != nil {
+                            Picker("Preview", selection: $showCurrent) {
+                                Text("Now").tag(true)
+                                Text("After").tag(false)
+                            }.pickerStyle(.segmented).labelsHidden().frame(width: 120).focused($switching)
+                        } else {
+                            if updating { ProgressView().controlSize(.small) }
+                            Text(isSample ? "Sample layout" : screen == .plan ? "Click an app to move it" : screen == .done && finished != nil ? "On your iPhone now" : "Planned layout")
+                        }
+                        // The switch must not move when only one of its two layouts has more pages.
+                        if max(count, proposed.pages.count, current?.pages.count ?? 0) > 1 { Spacer(minLength: 0) }
+                        if count > 1 {
+                            turn("Previous page", "chevron.left", .leftArrow, by: -1).disabled(shown == 0)
+                            Text("Page \(shown + 1) of \(count)").monospacedDigit().frame(width: 84)
+                            turn("Next page", "chevron.right", .rightArrow, by: 1).disabled(shown == count - 1)
+                        }
+                    }.font(.system(size: 12, weight: .semibold)).foregroundColor(.ocean).frame(width: 316, height: 22)
+                    .onChange(of: count) { page = shown }
                 }
             }
         }
-        .onAppear {
-            if plan == nil { run(Request(action: "demo"), status: "Loading sample...") }
-        }
-        .alert(confirmation?.action == "apply" ? "Replace this Home Screen?" : "Restore this backup?",
-               isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }),
-               presenting: confirmation) { request in
-            Button("Cancel", role: .cancel) {}
-            Button(request.action == "apply" ? "Apply layout" : "Restore layout", role: .destructive) {
-                run(request, status: "Keep your iPhone connected. Checking the layout...")
+    }
+
+    private func turn(_ title: String, _ symbol: String, _ key: KeyEquivalent, by step: Int) -> some View {
+        Button(action: click { page += step }) {
+            Image(systemName: symbol).frame(width: 22, height: 22).background(.white.opacity(0.7), in: Circle()).contentShape(Circle())
+        }.buttonStyle(.plain).help(title).accessibilityLabel(title)
+        .keyboardShortcut(switching ? nil : KeyboardShortcut(key, modifiers: []))  // The switch uses the arrow keys too.
+    }
+
+    /// What clicking an app or folder in the preview opens.
+    private func editor(_ icon: Icon) -> AnyView {
+        AnyView(VStack(alignment: .leading, spacing: 14) {
+            if let members = icon.pages?.flatMap({ $0 }) {
+                Text(icon.displayName).font(.headline)
+                ForEach(members.keyed, id: \.key) { placement($0.icon) }
+            } else {
+                placement(icon)
             }
-        } message: { request in
-            Text(request.action == "apply"
-                 ? "This replaces the Dock and Home Screen pages on \(review?.name ?? "your iPhone"). A backup will be saved on this Mac first."
-                 : "Backup \(request.backup ?? "") will replace the current layout on its original iPhone. The current layout is saved in Backups first.")
+        }.padding(16).frame(width: 290).foregroundColor(.ink))
+    }
+
+    private func placement(_ icon: Icon) -> some View {
+        let id = icon.bundleId ?? ""
+        let usage = report?.apps?.first { $0.id == id }
+        let chosen = choices.first { $0.id == id }?.place
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                AppTile(icon: icon, size: 30)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(catalog.name(icon)).font(.callout.weight(.semibold))
+                    if let usage { Text("\(usage.opens) opens, \(usage.searches) of them searches").font(.caption).foregroundColor(.secondary) }
+                }
+            }
+            HStack(spacing: 6) {
+                ForEach([(Place.dock, "Dock"), (.page, "Page 1"), (.library, "App Library")], id: \.0) { place, title in
+                    Button(title) { move(id, to: chosen == place ? nil : place) }
+                        .buttonStyle(.bordered).tint(chosen == place ? .ocean : nil)
+                        .accessibilityLabel("\(title), \(catalog.name(icon))")
+                }
+            }.controlSize(.small)
+            if chosen != nil { Text("You placed this. Click again to undo.").font(.caption).foregroundColor(.secondary) }
         }
+    }
+
+    /// Often opened, but not on Page 1 or in the Dock.
+    private var suggestions: [AppUsage] {
+        let placed = Set(plan?.targetLayout.firstPage.compactMap(\.bundleId) ?? [])
+        return Array((report?.apps ?? []).filter { !placed.contains($0.id) }.sorted { $0.opens > $1.opens }.prefix(8))
     }
 
     @ViewBuilder private var content: some View {
         switch screen {
-        case .welcome:
-            heading("HOME SCREEN PLANNER", "Your favorite apps,\ncloser at hand.")
-            detail("See which apps you keep searching for. Give them a place on your first page or in the Dock.")
-            row("chart.bar.fill", "Based on your routine", "Uses app launches synced through Screen Time.")
-            row("iphone", "Preview before you apply", "Nothing moves until you review and confirm.")
-            row("lock.fill", "Private by design", "Analysis runs on this Mac. No account or uploads.")
-            primary("Plan my Home Screen", "arrow.right") { show(.setup) }
-            Button("Explore the sample layout") { show(.layout) }.buttonStyle(.link).disabled(plan == nil)
-        case .setup:
-            heading("GET STARTED", "Connect Screen Time")
-            detail("No cable is needed to plan. Use the same Apple Account on your Mac and iPhone.")
-            row("1.circle.fill", "Share Across Devices", "Turn this on under Screen Time in Settings on your iPhone and System Settings on your Mac.")
-            row("2.circle.fill", "Allow Full Disk Access", "macOS protects synced app history. Add iPhone Optimizer to Full Disk Access, then quit and reopen this app.")
-            Button("Open Full Disk Access...") {
-                if let pane = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
-                    NSWorkspace.shared.open(pane)
+        case .start:
+            heading("Stop searching for\nyour own apps.")
+            detail("See a Home Screen built from the apps you really open. Nothing on your iPhone changes until you approve it.")
+            primary("Plan my Home Screen", "arrow.right", action: start)
+            Toggle("Show real app icons", isOn: $storeIcons).toggleStyle(.checkbox)
+            detail("Your app history is only read, never changed, and never leaves this Mac. For icons and names, the app asks Apple's App Store about the apps you use, but not how often. Turn that off above.")
+        case .access:
+            if access == "empty" {
+                heading("Share your iPhone's Screen Time")
+                detail("Access works, but this Mac has no iPhone app history yet.")
+                row("iphone", "On your iPhone", "Settings > Screen Time > Share Across Devices.")
+                row("laptopcomputer", "On this Mac", "Turn on the same switch. Use the same Apple Account.")
+                primary("Open Screen Time settings", "arrow.up.forward") { settings("com.apple.Screen-Time-Settings.extension") }
+                waiting("Waiting for the first sync, which can take a while. This page continues by itself.")
+            } else {
+                heading("Turn on one switch")
+                detail("macOS keeps your synced app history behind Full Disk Access. The name sounds broad, and there is no narrower switch.")
+                row("eye", "What it reads", "Which iPhone apps you opened, when, and from where. Not messages, photos or files.")
+                row("lock", "What it does with it", "Works out your layout on this Mac. Your history is never changed or sent anywhere. Turn access off whenever you like.")
+                primary("Open Full Disk Access", "arrow.up.forward") { settings("com.apple.preference.security?Privacy_AllFiles") }
+                HStack(spacing: 13) {
+                    Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 52, height: 52)
+                        .onDrag { NSItemProvider(contentsOf: Bundle.main.bundleURL) ?? NSItemProvider() }
+                        .accessibilityLabel("iPhone Optimizer app icon")
+                    detail("Turn on iPhone Optimizer in the list. Not there? Drag this icon into it.")
                 }
+                waiting("Waiting for access. This page continues by itself.")
+                Button("Already on? Reopen the app", action: click(reopen)).buttonStyle(.link)
             }
-            row("3.circle.fill", "Analyze app launches", "Reads app identifiers, times and launch methods, not the content of your apps.")
-            options
-            primary("Analyze my apps", "chart.bar.fill", action: analyze)
-            back
-        case .layout:
-            if let plan {
-                heading(isSample ? "FICTIONAL DATA  /  7 DAYS" : "YOUR PROPOSED LAYOUT", "Your first page")
-                HStack(spacing: 28) {
-                    number(plan.estimatedMonthlyTripsSaved.formatted(), "Fewer searches / month")
-                    number("\(Int(plan.estimatedFrictionReductionPct.rounded()))%", "Less launch effort")
-                }
-                detail("Estimates assume promoted apps open in one tap. Includes App Library trips and Spotlight searches.")
-                if let opens = report?.opens, let days = report?.days, let last = report?.lastSync {
-                    Text("\(opens.formatted()) launches over \(days, specifier: "%.1f") days  /  Latest: \(last)")
-                        .font(.caption).foregroundColor(.secondary)
-                }
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Why these Dock apps?").font(.headline)
-                    ForEach(plan.dockRationale, id: \.self) { Text($0).font(.callout) }
-                    ForEach(plan.targetLayout.pages.first?.filter { $0.pages != nil } ?? [], id: \.displayName) { folder in
-                        Text("\(folder.displayName): \(folder.pages?.flatMap { $0 }.map(\.displayName).joined(separator: ", ") ?? "")")
-                            .font(.callout)
+        case .plan:
+            heading("Your new Home Screen")
+            impact(report)
+            Text("Based on the \(report?.opens?.formatted() ?? "") times you opened an app from its icon or a search in the last \(Int((report?.days ?? 0).rounded())) days.")
+                .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+            primary("Put this on my iPhone", "iphone") { waitingFor = ""; show(.connect) }.disabled(updating)
+            detail("Your other pages stay. What no longer fits on Page 1 goes to Page 2.")
+            widgetSwitches
+            if !suggestions.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Not on Page 1").font(.headline)
+                    detail("Your most opened apps that are not on it. Click one to add it.")
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 12) {
+                        ForEach(suggestions) { app in
+                            let icon = Icon(displayName: app.name, bundleId: app.id, pages: nil, kind: "app", size: nil)
+                            Button { page = 0; move(app.id, to: .page) } label: {
+                                VStack(spacing: 4) {
+                                    AppTile(icon: icon, size: 38)
+                                    Text(catalog.name(icon)).font(.caption).lineLimit(1)
+                                    Text("\(app.opens) opens").font(.caption2).foregroundColor(.secondary)
+                                }.frame(maxWidth: .infinity).contentShape(Rectangle())
+                            }.buttonStyle(.plain).accessibilityLabel("Add \(catalog.name(icon)) to Page 1")
+                        }
                     }
                 }
-                if !plan.targetLayout.smartStacksToCreate.isEmpty {
-                    detail("Widget suggestions reserve space. Add the widgets and stack them by hand after applying.")
-                }
-                if isSample {
-                    primary("Make my own layout", "arrow.right") { show(.setup) }
-                    back
-                } else {
-                    Button("Customize apps and widgets...") { query = ""; show(.preferences) }
-                    detail("To apply, connect one trusted iPhone by USB or Finder Wi-Fi sync. You can also follow this preview manually.")
-                    primary("Review on my iPhone", "iphone") {
-                        run(Request(action: "review", plan: report?.plan), status: "Checking the connected iPhone...")
-                    }
-                    Button("Refresh Screen Time") { show(.setup) }.buttonStyle(.link)
-                }
             }
-        case .preferences:
-            heading("PREFERENCES", "Tune your layout")
-            options
-            detail("Automatic follows usage, but keeps social apps such as Instagram in App Library. Choose Allow on Home to include one. Outside Dock keeps an app eligible for Page 1. Your choices are saved on this Mac.")
-            TextField("Filter by app name", text: $query).textFieldStyle(.roundedBorder)
-            List((report?.apps ?? []).filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }) { app in
-                HStack {
-                    AppTile(name: app.name, size: 26)
-                    VStack(alignment: .leading) {
-                        Text(app.name).lineLimit(1)
-                        Text("\(app.opens) opens").font(.caption).foregroundColor(.secondary)
-                    }.help(app.id)
-                    Spacer()
-                    Picker("Placement", selection: Binding(get: { placement[app.id] ?? .automatic },
-                                                          set: { placement[app.id] = $0 })) {
-                        ForEach(Placement.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }.labelsHidden().frame(width: 130)
-                }
-            }.frame(height: 230)
-            primary("Update preview", "arrow.clockwise", action: analyze)
-            back
+            if !choices.isEmpty || !widgetChoices.isEmpty {
+                Button("Undo my changes", action: click { page = 0; savedChoices = ""; widgetChoices = [:]; refresh() }).buttonStyle(.link)
+            }
+        case .connect:
+            heading("Connect your iPhone")
+            detail("You will see every change before anything moves.")
+            row("cable.connector", "Plug in your iPhone", "Use a cable that can carry data. Some only charge.")
+            row("lock.open", "Unlock it and tap Trust", "Your iPhone may ask for its passcode.")
+            if !(paired && wireless) { status("Waiting for your iPhone. This page continues by itself.") }
+            Divider()
+            DisclosureGroup(isExpanded: Binding(get: { wireless }, set: { Journey.click(); setWireless($0) })) {
+                VStack(alignment: .leading, spacing: 19) { wirelessSteps }
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.top, 14)
+            } label: {
+                Text("No cable? Connect over Wi-Fi").font(.headline).contentShape(Rectangle())
+                    .onTapGesture { Journey.click(); setWireless(!wireless) }
+            }
+            back(.plan)
         case .review:
-            heading("REVIEW CHANGES", review?.name ?? "iPhone")
-            detail("\(review?.connection ?? "")  /  Device ending in \(String(review?.device?.suffix(6) ?? ""))")
+            heading("Ready for \(review?.name ?? "your iPhone")")
+            detail("\(review?.connection ?? ""), iPhone ending in \(String(review?.device?.suffix(6) ?? "")). This changes the Dock and Page 1. Everything else stays, except for the moves below. No apps are deleted, and the current layout is backed up first.")
+            impact(review)
+            primary("Update my Home Screen", "checkmark") {
+                change(Request(action: "apply", plan: review?.plan, device: review?.device, confirmed: true, wifi: wifi && review?.connection == "USB"))
+            }.disabled(updating)
+            widgetSwitches
+            if review?.connection == "USB" {
+                Toggle("Also let this Mac reach this iPhone over Wi-Fi next time", isOn: $wifi).toggleStyle(.checkbox)
+            }
             VStack(alignment: .leading, spacing: 6) {
                 Text("What changes").font(.headline)
-                ForEach(review?.changes ?? [], id: \.self) { Text($0).font(.callout).fixedSize(horizontal: false, vertical: true) }
+                ForEach(review?.changes ?? [], id: \.self) { Text($0).font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled) }
             }
-            ForEach(review?.steps ?? [], id: \.self) { step in row("checkmark.circle", step, "") }
-            detail("Experimental: all current pages and the Dock are replaced. Other apps stay installed in App Library. Keep an independent backup and check your iPhone afterwards.")
             ForEach(review?.followups ?? [], id: \.self) { detail($0) }
-            primary("Back up and apply...", "iphone") {
-                confirmation = Request(action: "apply", plan: review?.plan, device: review?.device, confirmed: true)
-            }
-            back
+            detail("This is experimental. Keep a separate iPhone backup.")
+            back(.plan)
         case .backups:
-            heading("RECOVERY", "Your backups")
+            heading("Backups")
             if backups.isEmpty {
-                row("clock.arrow.circlepath", "No backups yet", "A backup is saved on this Mac before each layout change. Previews do not make backups.")
+                detail("None yet. One is saved on this Mac before each change to your iPhone.")
             } else {
-                detail("Connect the original iPhone. Restoring replaces its current layout.")
+                detail("Connect the original iPhone to restore a layout.")
                 ForEach(backups) { backup in
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
@@ -323,52 +503,63 @@ private struct Workspace: View {
                                 .font(.caption).foregroundColor(.secondary)
                         }
                         Spacer()
-                        if backup.available {
-                            Button("Restore...") {
-                                confirmation = Request(action: "restore", backup: backup.id, confirmed: true)
-                            }
-                        }
+                        if backup.available { Button("Restore...", action: click { restoring = backup }) }
                     }
                     Divider()
                 }
             }
-            back
-        case .finished:
-            heading("VERIFIED ON DEVICE", "All set")
+            back(isSample ? (started ? .access : .start) : .plan)
+        case .done:
+            heading("All set")
             detail(result)
-            primary("View backups", "clock.arrow.circlepath", action: loadBackups)
-            back
+            if let undo {
+                Button("Undo this change...", action: click {
+                    restoring = Backup(id: undo, date: "before this change", mode: "", suffix: "", available: true, beforeRestore: nil)
+                })
+            }
+            back(isSample ? .start : .plan)
         }
     }
 
-    private var options: some View {
-        VStack(spacing: 12) {
-            Picker("Lookback", selection: $days) {
-                ForEach([7, 14, 30], id: \.self) { Text("\($0) days").tag($0) }
-            }.pickerStyle(.segmented)
-            Picker("Widget stacks", selection: $stacks) {
-                Text("None").tag(0)
-                Text("Up to 1").tag(1)
-                Text("Up to 2").tag(2)
-            }.pickerStyle(.segmented)
+    @ViewBuilder private var wirelessSteps: some View {
+        if paired {
+            status("Paired. Keep your iPhone unlocked.")
+        } else if !code.isEmpty {
+            row("lock.iphone", "Enter this code on your iPhone", "If it asks for its own passcode first, enter that, then this code.")
+            Text(code).font(.system(size: 44, weight: .bold, design: .monospaced)).kerning(6).foregroundColor(.ocean)
+                .textSelection(.enabled).accessibilityLabel("Pairing code \(code.map(String.init).joined(separator: " "))")
+        } else {
+            if !pairingNote.isEmpty { row("exclamationmark.triangle", pairingNote, "") }
+            detail("Needs iOS 27 and an Apple setting called Developer Mode. Turning it on restarts your iPhone and lowers some of its security protections. You can turn it off when you are done.")
+            row("1.circle", "Turn on Developer Mode", "On your iPhone, open Settings > Privacy & Security > Developer Mode, near the bottom. Turn on the switch and tap Restart. Already on? Skip to step 3.")
+            row("2.circle", "Confirm after the restart", "Unlock your iPhone, tap Enable, and enter your passcode.")
+            row("3.circle", "Pair with this Mac", "Use the same Wi-Fi on both. Open the Developer Mode page again. Under the switch, tap Pair with iPhone Optimizer, then Pair.")
+            row("4.circle", "Enter two codes", "First your iPhone's own passcode. Then the 6-digit code that appears here.")
         }
     }
 
-    private var back: some View {
-        Button("Back") { show(previous) }.buttonStyle(.link)
+    private func back(_ target: Screen) -> some View {
+        Button("Back", action: click { show(target) }).buttonStyle(.link)
     }
 
-    private func heading(_ label: String, _ title: String) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(label).font(.system(size: 11, weight: .bold)).tracking(1.5).foregroundColor(.ocean)
-            Text(title).font(.system(size: 34, weight: .bold, design: .rounded))
-                .fixedSize(horizontal: false, vertical: true)
-        }
+    private func waiting(_ text: String) -> some View {
+        HStack(spacing: 9) { ProgressView().controlSize(.small); detail(text) }
+    }
+
+    /// One status line, and at most one problem. Having no iPhone yet is not a problem.
+    @ViewBuilder private func status(_ text: String) -> some View {
+        waiting(text)
+        if pairingNote.isEmpty && !waitingFor.isEmpty && !waitingFor.hasPrefix("No trusted iPhone") { detail(waitingFor) }
+    }
+
+    private func heading(_ title: String) -> some View {
+        Text(title).font(.system(size: 34, weight: .bold, design: .rounded)).fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
     }
 
     private func detail(_ text: String) -> some View {
         Text(text).font(.system(size: 14)).lineSpacing(3).foregroundColor(Color(hex: 0x475e64))
-            .fixedSize(horizontal: false, vertical: true)
+            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
     }
 
     private func row(_ symbol: String, _ title: String, _ subtitle: String) -> some View {
@@ -376,8 +567,48 @@ private struct Workspace: View {
             Image(systemName: symbol).font(.system(size: 17, weight: .semibold)).foregroundColor(.ocean)
                 .frame(width: 36, height: 36).background(Color(hex: 0xe1f4ee), in: RoundedRectangle(cornerRadius: 11))
             VStack(alignment: .leading, spacing: 3) {
-                Text(title).font(.headline).fixedSize(horizontal: false, vertical: true)
+                Text(title).font(.headline).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
                 if !subtitle.isEmpty { detail(subtitle) }
+            }
+        }
+    }
+
+    /// What the layout changes, counted from real opens and searches.
+    @ViewBuilder private func impact(_ reply: Reply?) -> some View {
+        if let near = reply?.oneTap {
+            HStack(alignment: .top, spacing: 28) {
+                number("\(near)%", "of app opens are one tap away" + (reply?.oneTapNow.map { $0 == near ? ", same as now" : ", now \($0)%" } ?? ""))
+                if let covered = reply?.searchesCovered, let searches = reply?.searches, searches > 0 {
+                    number("\(covered) of \(searches)", "searches were for apps on Page 1 or in the Dock")
+                }
+            }
+        }
+    }
+
+    /// Widgets that are on the iPhone already. The app cannot add new ones.
+    @ViewBuilder private var widgetSwitches: some View {
+        let reply = screen == .review ? review : report
+        let widgets = reply?.currentLayout()?.widgets ?? []
+        if !widgets.isEmpty {
+            let on = Set(((try? reply?.layout())?.targetLayout.pages.first ?? []).compactMap(\.uniqueIdentifier))
+            let free = 16 - widgets.filter { on.contains($0.uniqueIdentifier ?? "") }.reduce(0) { $0 + $1.cells }
+            VStack(alignment: .leading, spacing: 9) {
+                Text("Your widgets on Page 1").font(.headline)
+                detail("A small widget takes the space of 4 apps. One you switch off moves to Page 2. It is not deleted.")
+                ForEach(widgets, id: \.uniqueIdentifier) { widget in
+                    let id = widget.uniqueIdentifier ?? "", shown = on.contains(id)
+                    Toggle(isOn: Binding(get: { shown }, set: {
+                        Journey.click(); page = 0; showCurrent = false; widgetChoices[id] = $0; refresh()
+                    })) {
+                        HStack {
+                            Text(widget.displayName)
+                            Spacer()
+                            if !shown && widget.cells > free { Text("No room").font(.caption).foregroundColor(.secondary) }
+                        }
+                    }
+                    .toggleStyle(.switch).controlSize(.small).disabled(updating || !shown && widget.cells > free)
+                    .accessibilityLabel("\(widget.displayName) widget on Page 1")
+                }
             }
         }
     }
@@ -390,7 +621,7 @@ private struct Workspace: View {
     }
 
     private func primary(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        Button(action: click(action)) {
             HStack {
                 Text(title)
                 Spacer()

@@ -8,7 +8,7 @@ identity = os.environ.get("SIGN_IDENTITY") or None
 metadata = Path(os.environ["ENGINE_METADATA"])
 analysis = Analysis(
     [str(Path(SPECPATH) / "helper.py")],
-    datas=[(str(metadata), f"iphone_optimizer-{version}.dist-info"), *copy_metadata("pymobiledevice3")],
+    datas=[(str(metadata), f"iphone_optimizer-{version}.dist-info"), *copy_metadata("pymobiledevice3", recursive=True)],
     excludes=["IPython", "pytest", "PIL", "tkinter"],
 )
 archive = PYZ(analysis.pure)

@@ -59,7 +59,7 @@ def generate_plan(
     days: Annotated[int, Field(ge=1)] = 30,
     exclude_from_dock: list[str] | None = None,
     keep_in_library: list[str] | None = None,
-    smart_stacks: Annotated[int, Field(ge=0, le=2)] = 2,
+    smart_stacks: Annotated[int, Field(ge=0, le=2)] = 0,
     allow_on_home: list[str] | None = None,
 ) -> dict[str, Any]:
     """Generate and save a Home Screen plan. Returns a plan_id to preview with apply_plan.

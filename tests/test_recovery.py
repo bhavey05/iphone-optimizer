@@ -6,6 +6,7 @@ import asyncio
 import io
 import json
 import time
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -15,7 +16,16 @@ from typer.testing import CliRunner
 from iphone_optimizer import cli, desktop, mcp_server, service
 from iphone_optimizer.demo import demo_plan
 from iphone_optimizer.executor.runner import HybridExecutor, RunStatus, StepStatus, exclusive
-from iphone_optimizer.model.layout import AppItem, FolderItem, LayoutState, from_icon_state, placed_bundle_ids, to_root_archive
+from iphone_optimizer.model.layout import (
+    AppItem,
+    FolderItem,
+    LayoutState,
+    fingerprint,
+    from_icon_state,
+    layout_matches,
+    placed_bundle_ids,
+    to_root_archive,
+)
 from iphone_optimizer.optimizer.engine import OptimizerEngine, fit_to_device
 from iphone_optimizer.telemetry.biome import AppMetrics, BiomeSummary, CF_EPOCH, friendly_name
 from iphone_optimizer.transports.lockdown import LockdownDeviceInfo, LockdownTransport, device_errors
@@ -112,7 +122,8 @@ async def test_desktop_reports_what_happened_after_a_lost_connection(tmp_path, m
     monkeypatch.setattr(service, "probe_capabilities", AsyncMock(return_value=USB))
     monkeypatch.setattr(LockdownTransport, "read_layout", lambda self: phone.read_layout())
     monkeypatch.setattr(LockdownTransport, "apply_layout", lambda self, *a, **kw: phone.apply_layout(*a, **kw))
-    request = desktop.Request(action="apply", plan=real_plan().model_dump_json(), device="phone", confirmed=True)
+    plan = service.merge_with_phone(real_plan(), (await phone.read_layout())[0]).model_dump_json()
+    request = desktop.Request(action="apply", plan=plan, device="phone", confirmed=True)
     if message:
         with pytest.raises(RuntimeError, match=message):
             await desktop.handle(request, tmp_path)
@@ -143,6 +154,123 @@ async def test_usb_is_preferred_when_the_phone_is_also_on_wifi(monkeypatch) -> N
     found = [SimpleNamespace(connection_type=kind, serial="phone") for kind in ("Network", "USB")]
     monkeypatch.setattr(usbmux, "list_devices", AsyncMock(return_value=found))
     assert [d.connection_type for d in await LockdownTransport.discover_devices()] == ["USB", "Network"]
+
+
+# Widgets
+
+
+def widget(name: str, size: str = "small") -> dict:
+    """A widget as an iPhone sends it over USB: no display name, and typed private data."""
+    return {
+        "iconType": "custom", "elementType": "widget", "gridSize": size, "displayIdentifier": f"ID-{name}",
+        "containerBundleIdentifier": "com.apple.weather", "widgetIdentifier": "com.apple.weather",
+        "intent": {"secret": b"\xff\x00", "date": datetime(2026, 1, 1)},
+    }
+
+
+@pytest.fixture
+def widget_phone(monkeypatch) -> Phone:
+    phone = Phone()
+    phone.installed["com.apple.weather"] = {"CFBundleDisplayName": "Weather"}
+    phone.raw = [["old.app"], ["com.apple.Maps", widget("top"), widget("big", "large"), widget("wide", "medium")], [widget("other")]]
+    monkeypatch.setattr(service, "probe_capabilities", AsyncMock(return_value=USB))
+    monkeypatch.setattr(LockdownTransport, "read_layout", lambda self: phone.read_layout())
+    monkeypatch.setattr(LockdownTransport, "apply_layout", lambda self, *a, **kw: phone.apply_layout(*a, **kw))
+    monkeypatch.setattr(LockdownTransport, "device_info", AsyncMock(return_value=PHONE))
+    return phone
+
+
+async def review_and_apply(tmp_path, plan):
+    review = await desktop.handle(desktop.Request(action="review", plan=plan), tmp_path)
+    request = desktop.Request(action="apply", plan=review["plan"], device="phone", confirmed=True)
+    return review, lambda: desktop.handle(request, tmp_path)
+
+
+async def test_the_review_shows_exactly_the_widgets_that_are_written(tmp_path, widget_phone) -> None:
+    before = list(widget_phone.raw)
+    review, apply = await review_and_apply(tmp_path, real_plan().model_dump_json())
+    target = service.OptimizationPlan.model_validate_json(review["plan"]).target_layout
+    assert "secret" not in json.dumps(review)
+    assert [item.display_name for item in target.pages[0][:2]] == ["Weather", "Weather"]
+    assert "Weather widget: Page 1 -> Page 2" in review["changes"]
+    assert not any("Smart Stack" in note for note in review["followups"]), "kept widgets used the reserved rows"
+    done = await apply()
+    pages = widget_phone.raw["iconLists"]
+    # Bytes and dates come back exactly as the phone sent them.
+    assert pages[0][:2] == [before[1][1], before[1][3]] and pages[1][:2] == [before[1][2], before[2][0]]
+    on_phone = (await widget_phone.read_layout())[0]
+    assert layout_matches(target, on_phone)
+    assert fingerprint(LayoutState.model_validate_json(done["current"])) == fingerprint(on_phone), "the last page shows the iPhone"
+    written = widget_phone.raw
+    review, apply = await review_and_apply(tmp_path, real_plan().model_dump_json())
+    assert review["changes"] == ["No apps change place."]
+    await apply()
+    assert widget_phone.raw == written
+
+
+async def test_a_widget_switch_moves_it_off_page_1_and_back(tmp_path, widget_phone, monkeypatch) -> None:
+    monkeypatch.setattr(service, "analyze_biome", lambda **kw: summary(com_apple_Maps=9, com_apple_Music=5, com_apple_camera=3))
+    monkeypatch.setattr(desktop, "discover_iphone_device_dir", lambda: tmp_path)
+
+    async def plan(**widgets: bool):
+        reply = await desktop.handle(desktop.Request(action="analyze", widgets=widgets), tmp_path)
+        layout = service.OptimizationPlan.model_validate_json(reply.get("fitted") or reply["plan"]).target_layout
+        return reply, [[item.unique_identifier for item in page if item.kind == "widget"] for page in layout.pages[:2]]
+
+    assert (await plan())[1] == [[]], "no iPhone was read yet"
+    await review_and_apply(tmp_path, (await plan())[0]["plan"])
+    reply, widgets = await plan()
+    assert widgets == [["ID-top", "ID-wide"], ["ID-big", "ID-other"]] and reply["oneTap"] == 100
+    reply, widgets = await plan(**{"ID-wide": False, "ID-other": True, "deleted": False})
+    assert widgets == [["ID-top", "ID-other"], ["ID-big", "ID-wide"]]
+    assert "Weather widget: Page 1 -> new Page 2" in reply["changes"] and widget_phone.writes == 0
+    # The switch position is part of the plan, so a review and an apply use it too.
+    _, apply = await review_and_apply(tmp_path, reply["plan"])
+    await apply()
+    assert (await plan())[1] == widgets
+
+
+async def test_a_reviewed_layout_keeps_what_the_phone_has_but_a_plan_cannot_add(tmp_path, widget_phone) -> None:
+    widget_phone.installed["old.game"] = {"CFBundleDisplayName": "Old game", "IsDemotedApp": True}
+    offloaded = {"displayIdentifier": "old.game", "displayName": "Old game"}
+    alone = {"displayName": "Alone", "listType": "folder", "iconLists": [["old.app"]]}
+    clip = {"displayIdentifier": "c1", "displayName": "Recipes", "webClipURL": "https://example.com"}
+    widget_phone.raw = [[], ["com.apple.Maps"], [offloaded, alone, clip]]
+    review, apply = await review_and_apply(tmp_path, real_plan().model_dump_json())
+    target = service.OptimizationPlan.model_validate_json(review["plan"]).target_layout
+    assert {"Old game", "Alone", "Recipes"} <= {item.display_name for page in target.pages for item in page}
+    await apply()
+    assert fingerprint((await widget_phone.read_layout())[0]) == fingerprint(target)
+
+
+async def test_an_app_deleted_from_app_library_after_the_review_stops_the_apply(tmp_path, widget_phone) -> None:
+    _, apply = await review_and_apply(tmp_path, real_plan().model_dump_json())
+    del widget_phone.installed["com.apple.Music"]
+    with pytest.raises(RuntimeError, match="No longer available.*Music"):
+        await apply()
+    assert widget_phone.writes == 0 and [path.name for path in tmp_path.iterdir()] == ["phone.json"]
+
+
+@pytest.mark.parametrize("change", [
+    lambda page: page.pop(1), lambda page: page.append(widget("new")), lambda page: page.insert(0, page.pop(3)),
+    lambda page: page.append("new.app"),
+])
+async def test_a_phone_changed_after_the_review_needs_a_new_review(tmp_path, widget_phone, change) -> None:
+    _, apply = await review_and_apply(tmp_path, real_plan().model_dump_json())
+    change(widget_phone.raw[1])
+    with pytest.raises(RuntimeError, match="changed after the review"):
+        await apply()
+    assert widget_phone.writes == 0 and [path.name for path in tmp_path.iterdir()] == ["phone.json"]
+
+
+@pytest.mark.parametrize(("fail", "writes"), [("before", 2), ("after", 1)])
+async def test_kept_widgets_survive_an_interrupted_write(tmp_path, widget_phone, fail, writes) -> None:
+    before = list(widget_phone.raw)
+    widget_phone.fail = fail
+    _, run = await service.run_apply(real_plan(), ExecutionMode.LOCKDOWN, dry_run=False, state_dir=tmp_path)
+    assert run.status == RunStatus.INTERRUPTED
+    assert (await service.run_resume(run.run_id, tmp_path)).status == RunStatus.COMPLETED
+    assert widget_phone.writes == writes and widget_phone.raw["iconLists"][0][0] == before[1][1]
 
 
 # Plans
@@ -176,6 +304,24 @@ def test_social_apps_can_be_allowed(monkeypatch) -> None:
     assert "com.burbn.instagram" in placed_bundle_ids(plan.target_layout)
     with pytest.raises(ValueError, match="both allowed and kept"):
         service.build_optimization_plan(allow_on_home=["a"], keep_in_library=["a"])
+
+
+def test_parts_of_ios_are_not_offered_as_apps(monkeypatch) -> None:
+    monkeypatch.setattr(service, "analyze_biome", lambda **kw: summary(com_apple_ControlCenter=90, com_apple_MobileSMS=50, com_apple_Fitness=9))
+    _, plan = service.build_optimization_plan(smart_stacks=0)
+    assert set(placed_bundle_ids(plan.target_layout)) == {"com.apple.MobileSMS", "com.apple.Fitness"}
+
+
+def test_apps_can_be_pinned(monkeypatch) -> None:
+    opens = {f"com_example_a{i}": 100 - i for i in range(40)}
+    monkeypatch.setattr(service, "analyze_biome", lambda **kw: summary(com_ubercab_UberEats=50, net_kortina_labs_Venmo=50, com_reddit_Reddit=1, **opens))
+    _, plan = service.build_optimization_plan(
+        smart_stacks=0, pin_in_dock=["com.example.a39"], pin_on_page=["com.reddit.Reddit", "com.example.a0", "com.ubercab.UberEats"],
+    )
+    layout = plan.target_layout
+    assert layout.dock[0].bundle_id == "com.example.a39" and len(layout.dock) == 4
+    direct = [item.bundle_id for item in layout.pages[0] if isinstance(item, AppItem)]
+    assert {"com.reddit.Reddit", "com.example.a0", "com.ubercab.UberEats"} == set(direct[:3])
 
 
 def test_names_match_the_labels_on_the_phone() -> None:
@@ -267,12 +413,12 @@ class Screen(MirrorTransport):
         self.fail(name, args)
         if name == "press_home":
             self.view = "home"
-        elif name == "swipe":
-            self.view = "library"
         elif name == "type_text":
             self.query = args["text"]
         elif name == "touch":
-            if args["action"] == "end" and self.finger:
+            if args["action"] == "end" and self.view == "home":
+                self.view = "library"  # A sideways drag along the empty strip turns the page.
+            elif args["action"] == "end" and self.finger:
                 self.icons.append((self.query, *self.finger))
                 self.view = "home"
             self.finger = (args.get("x"), args.get("y")) if args["action"] != "end" else None
@@ -280,7 +426,7 @@ class Screen(MirrorTransport):
             # The Dock has no labels.
             rows = [(n, x, y + 38) for n, x, y in self.icons if y != DOCK_Y] or [("Search", 160, 592)]
             if self.view == "library":
-                rows = [("App Library", 160, 100)] + [(self.query, 160, 250)] * (self.query not in self.hidden)
+                rows = [("Q App Library", 160, 100)] + [(self.query, 160, 250)] * (self.query not in self.hidden)
             return "\n".join(f'- "{n}" at ({x}, {y})' for n, x, y in rows)
         return ""
 
@@ -315,7 +461,7 @@ async def test_a_pause_after_the_drop_does_not_add_the_app_twice(tmp_path) -> No
     assert run.status == RunStatus.PAUSED_FOR_HUMAN and len(screen.icons) == 3
     run = await ex.resume_run(run.run_id)
     names = [name for name, *_ in screen.icons]
-    assert run.status == RunStatus.COMPLETED and len(names) == len(set(names)) == 12
+    assert run.status == RunStatus.COMPLETED and len(names) == len(set(names)) == 14
     assert run.steps[-1].result["mirror_labels_missing"] == []
 
 

@@ -22,9 +22,10 @@ from ..model.layout import (
     FolderItem,
     LayoutChanges,
     LayoutState,
+    WidgetItem,
     from_icon_state,
     layout_matches,
-    preserve_widgets,
+    preserve_items,
 )
 from ..optimizer.engine import OptimizationPlan
 from ..transports.lockdown import LockdownTransport
@@ -117,6 +118,7 @@ class RunRecord(BaseModel):
     plan: OptimizationPlan
     changes: LayoutChanges | None = None
     layout_before: LayoutState | None = Field(default=None, exclude=True)
+    installed: dict[str, dict[str, Any]] = Field(default_factory=dict, exclude=True)
     steps: list[ExecutionStep] = Field(default_factory=list)
 
 
@@ -143,7 +145,7 @@ def compile_steps(plan: OptimizationPlan, transport: TransportPlan) -> list[Exec
     if transport.uses_lockdown:
         add(
             "lockdown_apply",
-            "Replace Dock and pages; keep existing widgets on trailing pages and other apps in App Library",
+            "Replace the Dock and Page 1; keep Page 1 widgets on top, put what no longer fits on Page 2 and keep the other pages",
             {"reserve_widget_gap": bool(target.smart_stacks_to_create)},
         )
     elif transport.uses_mirror:
@@ -314,6 +316,8 @@ class HybridExecutor:
             isinstance(item, FolderItem) for page in target.pages[:1] for item in page
         ):
             followups.append("Check that no folder moved into the empty top rows. The readback cannot verify gaps.")
+        if transport.uses_lockdown:
+            followups.append("An iPhone does not report empty gaps or hidden pages. After this change, gaps close and hidden pages show again. Undo cannot bring them back.")
         record = RunRecord(
             run_id=run_id,
             mode=transport.selected_mode,
@@ -323,6 +327,7 @@ class HybridExecutor:
             plan=plan,
             changes=changes,
             layout_before=self.snapshot[0] if self.snapshot else None,
+            installed=self.snapshot[2] if self.snapshot else {},
             steps=steps,
         )
         if dry_run:
@@ -359,7 +364,7 @@ class HybridExecutor:
         before = from_icon_state(plistlib.loads(archive.read_bytes()))
         current, _, self._installed_cache = await self.lockdown.read_layout()
         self._layout_before = before
-        if layout_matches(preserve_widgets(record.plan.target_layout, before), current):
+        if layout_matches(preserve_items(record.plan.target_layout, before), current):
             return "applied"
         return "unchanged" if layout_matches(before, current) else "different"
 
@@ -498,7 +503,7 @@ class HybridExecutor:
                     )
             if self.lockdown is None or self._layout_before is None:
                 raise RuntimeError("Missing live backup. Start a new apply before writing the layout.")
-            target = preserve_widgets(record.plan.target_layout, self._layout_before)
+            target = preserve_items(record.plan.target_layout, self._layout_before)
             result = await self.lockdown.apply_layout(target, installed_apps=self._installed_cache)
             if not result.get("verified"):
                 raise RuntimeError(f"Layout readback mismatch. Inspect your iPhone and backup {record.run_id} before retrying.")
@@ -561,7 +566,7 @@ class HybridExecutor:
                 page = record.plan.target_layout.pages[0] if record.plan.target_layout.pages else []
                 missing = [
                     item.display_name for item in page
-                    if not any(t == item.display_name.casefold() or (len(t) > 3 and item.display_name.casefold().startswith(t)) for t in seen)
+                    if not isinstance(item, WidgetItem) and not any(t == item.display_name.casefold() or (len(t) > 3 and item.display_name.casefold().startswith(t)) for t in seen)
                 ]
                 if missing:
                     record.manual_followups.append("Not seen on Page 1, check by hand: " + ", ".join(missing))
