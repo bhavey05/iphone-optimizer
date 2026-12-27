@@ -256,7 +256,7 @@ class LayoutChanges(BaseModel):
         return out + self.moves or ["No apps change place."]
 
 
-def layout_changes(before: LayoutState, after: LayoutState, unavailable: list[str] | None = None) -> LayoutChanges:
+def layout_changes(before: LayoutState, after: LayoutState, unavailable: list[str] | None = None, same_pages: bool = True) -> LayoutChanges:
     def locate(state: LayoutState) -> tuple[dict[Any, tuple[str, int, str]], set[str]]:
         """Name, page (0 is the Dock) and folder of each item, and the folder names."""
         places: dict[Any, tuple[str, int, str]] = {}
@@ -277,6 +277,8 @@ def layout_changes(before: LayoutState, after: LayoutState, unavailable: list[st
     new, new_folders = locate(after)
     # The page that keeps most items of an old page is that page, even if a new page before it changes its number.
     came_from = {0: 0, 1: 1}
+    if not same_pages:
+        came_from = {number: number for number in range(min(len(before.pages), len(after.pages)) + 1)}
     for (now, was), _ in Counter((place[1], old[key][1]) for key, place in new.items() if key in old).most_common():
         if now > 1 and was > 1 and now not in came_from and was not in came_from.values():
             came_from[now] = was
@@ -291,12 +293,20 @@ def layout_changes(before: LayoutState, after: LayoutState, unavailable: list[st
     def label(place: tuple[str, int, str], page: str = "Page") -> str:
         return place[2] + (f"{page} {place[1]}" if place[1] else "Dock")
 
+    app_of = {icon.key: icon.bundle_id for state in (before, after) for icon in app_icons(state)}
     shown = {icon.bundle_id for icon in app_icons(after)}
-    gone = sorted(((place[0], key in shown) for key, place in old.items() if key not in new), key=lambda item: item[0].casefold())
+    gone = sorted(((place[0], app_of.get(key) in shown) for key, place in old.items() if key not in new), key=lambda item: item[0].casefold())
+    # An app whose main icon takes the place of its second icon does not move.
+    replaced = {(app_of.get(key), *place[1:]) for key, place in old.items() if key not in new}
+
+    def moved(key: Any, place: tuple[str, int, str]) -> bool:
+        here = came_from.get(place[1]), place[2]
+        return (key not in old or old[key][1:] != here) and (app_of.get(key), *here) not in replaced
+
     return LayoutChanges(
         moves=[
             f"{place[0]}: {label(old[key]) if key in old else 'App Library'} -> {label(place, 'Page' if place[1] in came_from else 'new Page')}"
-            for key, place in new.items() if key not in old or old[key][1:] != (came_from.get(place[1]), place[2])
+            for key, place in new.items() if moved(key, place)
         ],
         renumbered=[
             f"Page {a} becomes Page {a + by}" if a == b else f"Pages {a} to {b} become Pages {a + by} to {b + by}"

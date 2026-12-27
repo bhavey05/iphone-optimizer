@@ -61,9 +61,11 @@ def generate_plan(
     keep_in_library: list[str] | None = None,
     smart_stacks: Annotated[int, Field(ge=0, le=2)] = 0,
     allow_on_home: list[str] | None = None,
+    keep_pages: bool = False,
 ) -> dict[str, Any]:
     """Generate and save a Home Screen plan. Returns a plan_id to preview with apply_plan.
 
+    Apps that do not earn a place on one or two pages move to App Library. Set keep_pages to keep the user's other pages.
     Social apps stay in App Library by default. Use allow_on_home (bundle IDs) only when the user asks for them.
     """
     _, plan = build_optimization_plan(
@@ -72,6 +74,7 @@ def generate_plan(
         keep_in_library=keep_in_library,
         smart_stacks=smart_stacks,
         allow_on_home=allow_on_home,
+        keep_pages=keep_pages,
     )
     return {"plan_id": save_plan(plan), **plan.model_dump(mode="json")}
 

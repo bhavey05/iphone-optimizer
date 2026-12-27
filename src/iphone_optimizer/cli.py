@@ -248,6 +248,7 @@ def plan(
     keep_hidden: list[str] = typer.Option([], "--keep-hidden", help="Bundle IDs to move to App Library"),
     allow: list[str] = typer.Option([], "--allow", help="Bundle IDs to allow on the Home Screen, such as social apps hidden by default"),
     smart_stacks: int = typer.Option(0, "--smart-stacks", min=0, max=2, help="New 2x2 widget stacks to leave room for. You add them by hand."),
+    keep_pages: bool = typer.Option(False, "--keep-pages", help="Keep your other pages. By default, apps that do not earn a place on one or two pages move to App Library"),
     out: Optional[Path] = typer.Option(None, "--out", "-o", help="Write plan JSON to file"),
     as_json: bool = typer.Option(False, "--json", help="Emit JSON output"),
 ) -> None:
@@ -258,6 +259,7 @@ def plan(
         keep_in_library=keep_hidden,
         smart_stacks=smart_stacks,
         allow_on_home=allow,
+        keep_pages=keep_pages,
     )
     if out:
         out.write_text(opt_plan.model_dump_json(indent=2))
@@ -270,11 +272,9 @@ def plan(
 
 
 def _show_plan(opt_plan: OptimizationPlan) -> None:
-    impact = opt_plan.impact(opt_plan.target_layout)
     console.print(Panel(Text(opt_plan.ascii_preview), title="Proposed Optimized Page 1"))
     console.print(
-        f"[bold green]One tap away:[/bold green] {impact['one_tap_pct']}% of the times you opened an app from its icon or a search. "
-        f"This covers {impact['searches_covered']:,} of your {impact['searches']:,} searches."
+        f"[bold green]One tap away:[/bold green] {opt_plan.one_tap(opt_plan.target_layout)}% of the times you opened an app from its icon or a search."
     )
     if opt_plan.dock_rationale:
         console.print("[bold]Dock rationale:[/bold] " + " | ".join(opt_plan.dock_rationale))
@@ -294,15 +294,16 @@ def apply(
     keep_hidden: list[str] = typer.Option([], "--keep-hidden", help="Bundle IDs to move to App Library"),
     allow: list[str] = typer.Option([], "--allow", help="Bundle IDs to allow on the Home Screen, such as social apps hidden by default"),
     smart_stacks: int = typer.Option(0, "--smart-stacks", min=0, max=2, help="New 2x2 widget stacks to leave room for. You add them by hand."),
+    keep_pages: bool = typer.Option(False, "--keep-pages", help="Keep your other pages. By default, apps that do not earn a place on one or two pages move to App Library"),
     confirm: bool = typer.Option(False, "--confirm", help="Execute live on device (default is safe dry-run)"),
 ) -> None:
     """Apply an OptimizationPlan using auto-negotiated Hybrid / Mirroring / Lockdown execution."""
     if plan_file:
-        if exclude_dock or keep_hidden or allow or days != 30 or smart_stacks:
+        if exclude_dock or keep_hidden or allow or days != 30 or smart_stacks or keep_pages:
             raise ValueError("Use planning options with `iphone-opt plan`, not with a saved --plan.")
         opt_plan = OptimizationPlan.model_validate_json(plan_file.read_text())
     else:
-        _, opt_plan = build_optimization_plan(days, exclude_dock, keep_hidden, smart_stacks, allow_on_home=allow)
+        _, opt_plan = build_optimization_plan(days, exclude_dock, keep_hidden, smart_stacks, allow_on_home=allow, keep_pages=keep_pages)
 
     transport_plan, record = asyncio.run(run_apply(opt_plan, mode=mode, dry_run=not confirm))
     console.print(f"[bold]Transport:[/bold] {transport_plan.selected_mode.value} — {transport_plan.rationale}")

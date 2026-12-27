@@ -49,6 +49,7 @@ private struct Workspace: View {
     @AppStorage("started") private var started = false
     @AppStorage("storeIcons") private var storeIcons = true
     @AppStorage("choices") private var savedChoices = ""
+    @AppStorage("keepPages") private var keepPages = false
 
     private var isSample: Bool { plan?.sample ?? true }
 
@@ -72,7 +73,7 @@ private struct Workspace: View {
 
     private func analysis() -> Request {
         func apps(_ place: Place) -> [String] { choices.filter { $0.place == place }.map(\.id) }
-        return Request(action: "analyze", hidden: apps(.library), dock: Array(apps(.dock).suffix(4)), page: apps(.page), widgets: widgetChoices)
+        return Request(action: "analyze", hidden: apps(.library), dock: Array(apps(.dock).suffix(4)), page: apps(.page), widgets: widgetChoices, keepPages: keepPages)
     }
 
     /// Returns false while macOS or Screen Time still has to be set up.
@@ -88,7 +89,7 @@ private struct Workspace: View {
             review?.plan = fitted
             review?.changes = reply.changes
             review?.oneTap = reply.oneTap
-            review?.searchesCovered = reply.searchesCovered
+            review?.leaving = reply.leaving
         } else {
             review = nil
         }
@@ -200,11 +201,11 @@ private struct Workspace: View {
     private func refresh() {
         updating = true
         notice = nil
-        let asked = (savedChoices, widgetChoices)
+        let asked = (savedChoices, widgetChoices, keepPages)
         Task { @MainActor in
             do { if try await !analyze() { show(.access) } } catch { notice = error.localizedDescription }
             // Another edit arrived while this one was being planned.
-            if asked != (savedChoices, widgetChoices) { refresh() } else { updating = false }
+            if asked != (savedChoices, widgetChoices, keepPages) { refresh() } else { updating = false }
             if screen == .review && review == nil { show(.connect) }
         }
     }
@@ -433,7 +434,7 @@ private struct Workspace: View {
             Text("Based on the \(report?.opens?.formatted() ?? "") times you opened an app from its icon or a search in the last \(Int((report?.days ?? 0).rounded())) days.")
                 .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
             primary("Put this on my iPhone", "iphone") { waitingFor = ""; show(.connect) }.disabled(updating)
-            detail("Your other pages stay. What no longer fits on Page 1 goes to Page 2.")
+            pagesSwitch
             widgetSwitches
             if !suggestions.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
@@ -473,11 +474,12 @@ private struct Workspace: View {
             back(.plan)
         case .review:
             heading("Ready for \(review?.name ?? "your iPhone")")
-            detail("\(review?.connection ?? ""), iPhone ending in \(String(review?.device?.suffix(6) ?? "")). This changes the Dock and Page 1. Everything else stays, except for the moves below. No apps are deleted, and the current layout is backed up first.")
+            detail("\(review?.connection ?? ""), iPhone ending in \(String(review?.device?.suffix(6) ?? "")). No apps are deleted, and the current layout is backed up first.")
             impact(review)
             primary("Update my Home Screen", "checkmark") {
                 change(Request(action: "apply", plan: review?.plan, device: review?.device, confirmed: true, wifi: wifi && review?.connection == "USB"))
             }.disabled(updating)
+            pagesSwitch
             widgetSwitches
             if review?.connection == "USB" {
                 Toggle("Also let this Mac reach this iPhone over Wi-Fi next time", isOn: $wifi).toggleStyle(.checkbox)
@@ -575,13 +577,42 @@ private struct Workspace: View {
 
     /// What the layout changes, counted from real opens and searches.
     @ViewBuilder private func impact(_ reply: Reply?) -> some View {
-        if let near = reply?.oneTap {
-            HStack(alignment: .top, spacing: 28) {
-                number("\(near)%", "of app opens are one tap away" + (reply?.oneTapNow.map { $0 == near ? ", same as now" : ", now \($0)%" } ?? ""))
-                if let covered = reply?.searchesCovered, let searches = reply?.searches, searches > 0 {
-                    number("\(covered) of \(searches)", "searches were for apps on Page 1 or in the Dock")
+        if let after = reply?.oneTap {
+            let gain = after - (reply?.oneTapNow ?? after)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 12) {
+                    if gain != 0 {
+                        percent(after - gain).foregroundColor(.secondary)
+                        Image(systemName: "arrow.right").font(.system(size: 22, weight: .bold)).foregroundColor(.secondary).accessibilityLabel("to")
+                    }
+                    percent(after).foregroundColor(.ocean)
+                    if gain != 0 {
+                        Text("\(gain > 0 ? "+" : "")\(gain) \(abs(gain) == 1 ? "point" : "points")").font(.system(size: 15, weight: .bold, design: .rounded))
+                            .foregroundColor(gain > 0 ? .white : Color(hex: 0x943e19)).padding(.horizontal, 11).padding(.vertical, 5)
+                            .background(gain > 0 ? Color.ocean : Color(hex: 0xfbe5da), in: Capsule())
+                    }
                 }
+                Text("of your app opens are one tap away" + (gain == 0 && reply?.oneTapNow != nil ? ", the same as now" : "")).font(.system(size: 15, weight: .medium))
+            }.accessibilityElement(children: .combine)
+        }
+    }
+
+    /// The plan uses as few pages as it can, unless the user wants the ones on the iPhone.
+    @ViewBuilder private var pagesSwitch: some View {
+        let reply = screen == .review ? review : report
+        let current = try? reply?.layout()
+        let forced = current?.keepPages == true && !keepPages  // There is too little history to choose.
+        VStack(alignment: .leading, spacing: 9) {
+            Text("Your pages").font(.headline)
+            if current?.keepPages == true {
+                detail(forced ? current?.pageRationale ?? "" : "Your other pages stay. What no longer fits on Page 1 goes to Page 2.")
+            } else {
+                if let why = current?.pageRationale, !why.isEmpty { detail(why) }
+                detail((reply?.leaving.map { $0 == 1 ? "1 app moves" : "\($0) apps move" } ?? "Apps you rarely open move") + " to App Library. You can still find and open them there.")
             }
+            Toggle(isOn: Binding(get: { current?.keepPages ?? keepPages }, set: { Journey.click(); page = 0; keepPages = $0; refresh() })) {
+                HStack { Text("Keep all my other pages"); Spacer() }
+            }.toggleStyle(.switch).controlSize(.small).disabled(updating || forced)
         }
     }
 
@@ -613,11 +644,8 @@ private struct Workspace: View {
         }
     }
 
-    private func number(_ text: String, _ label: String) -> some View {
-        VStack(alignment: .leading) {
-            Text(text).font(.system(size: 27, weight: .bold, design: .rounded)).foregroundColor(.ocean)
-            Text(label).font(.caption)
-        }
+    private func percent(_ value: Int) -> Text {
+        Text("\(value)%").font(.system(size: 46, weight: .bold, design: .rounded))
     }
 
     private func primary(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {

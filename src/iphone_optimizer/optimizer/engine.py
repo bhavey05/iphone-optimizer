@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -27,6 +28,10 @@ from ..telemetry.biome import BiomeSummary, friendly_name, is_system_screen
 
 PAGE_CELLS = 24
 MIN_APP_CELLS = 8
+# A second page has to add more than this share of the app opens.
+SECOND_PAGE_SHARE = 0.05
+# With less history, too many apps look unused to clear the other pages.
+MIN_DAYS_TO_CLEAR_PAGES = 14
 
 DEFAULT_DISTRACTION_BUNDLES: set[str] = {
     "com.reddit.Reddit",
@@ -87,6 +92,7 @@ class OptimizerConfig(BaseModel):
     pin_on_page: set[str] = Field(default_factory=set)
     preserve_original_page_hidden: bool = True
     max_folders: int = 3
+    keep_pages: bool = False
     include_focus_recommendations: bool = True
 
 
@@ -103,6 +109,11 @@ class OptimizationPlan(BaseModel):
     ascii_preview: str = ""
     # Apps the user put on Page 1.
     pinned: list[str] = Field(default_factory=list)
+    # Every app that may be placed, the most used first.
+    ranking: list[AppItem] = Field(default_factory=list)
+    # Keep the pages that are on the phone. Otherwise apps that do not fit on one page, or two if that helps, go to App Library.
+    keep_pages: bool = False
+    page_rationale: str = ""
     # Widgets the user switched on or off for Page 1, by identifier. The others stay where they are.
     widget_choices: dict[str, bool] = Field(default_factory=dict)
     # Apps the user sent to App Library. All other apps stay on the Home Screen.
@@ -116,13 +127,13 @@ class OptimizationPlan(BaseModel):
             return sum(map(self.worth, item.all_apps)) / 2
         return self.launches.get(item.bundle_id, 0) + self.searches.get(item.bundle_id, 0)
 
-    def impact(self, layout: LayoutState) -> dict[str, int]:
-        """What the Dock and Page 1 of a layout put one tap away."""
+    def one_tap(self, layout: LayoutState) -> int:
+        """Percent of the opens that were for an app in the Dock or on Page 1 of a layout."""
         near = {item.bundle_id for row in [layout.dock, *layout.pages[:1]] for item in row if isinstance(item, AppItem)}
-        return {
-            "one_tap_pct": round(100 * sum(self.launches.get(bid, 0) for bid in near) / max(sum(self.launches.values()), 1)),
-            "searches_covered": sum(self.searches.get(bid, 0) for bid in near), "searches": sum(self.searches.values()),
-        }
+        return self.percent(near)
+
+    def percent(self, bundle_ids: Iterable[str]) -> int:
+        return round(100 * sum(self.launches.get(bid, 0) for bid in bundle_ids) / max(sum(self.launches.values()), 1))
 
 
 class OptimizerEngine:
@@ -150,8 +161,11 @@ class OptimizerEngine:
         plan = OptimizationPlan(
             device_id=summary.device_id, target_layout=LayoutState(), launches=launches,
             searches={a.bundle_id: a.search_opens for a in summary.apps if a.search_opens and a.bundle_id in launches},
-            pinned=sorted(self.config.pin_on_page),
+            pinned=sorted(self.config.pin_on_page), keep_pages=self.config.keep_pages,
         )
+        if not plan.keep_pages and summary.days < MIN_DAYS_TO_CLEAR_PAGES:
+            plan.keep_pages = True
+            plan.page_rationale = f"Your other pages stay, because there is less than {MIN_DAYS_TO_CLEAR_PAGES} days of app history to choose from."
 
         # 1. The Dock is one tap away on every page, so it gets the apps that are used the most.
         ranked = sorted(
@@ -252,7 +266,8 @@ class OptimizerEngine:
         focus_hints = self._focus_hints(summary) if self.config.include_focus_recommendations else []
 
         plan = plan.model_copy(update={
-            "target_layout": target, "dock_rationale": dock_rationale, "smart_stack_rationale": stack_rationale,
+            "target_layout": target, "ranking": [AppItem(bundle_id=a.bundle_id, display_name=a.display_name) for a in ranked],
+            "dock_rationale": dock_rationale, "smart_stack_rationale": stack_rationale,
             "kept_hidden_apps": kept_hidden, "focus_mode_hints": focus_hints,
         })
         plan.ascii_preview = render_ascii_layout(target)
@@ -340,6 +355,10 @@ def fit_to_device(plan: OptimizationPlan, installed_apps: dict[str, dict[str, An
     })
     return plan.model_copy(update={
         "target_layout": target, "ascii_preview": render_ascii_layout(target),
+        "ranking": [
+            app.model_copy(update={"display_name": app_name(installed_apps[app.bundle_id], app.display_name)})
+            for app in plan.ranking if can_place(app.bundle_id, installed_apps)
+        ],
         "launches": {bid: count for bid, count in plan.launches.items() if can_place(bid, installed_apps)},
         "searches": {bid: count for bid, count in plan.searches.items() if can_place(bid, installed_apps)},
     }), dropped
@@ -350,15 +369,18 @@ def cells(row: list[GridItem]) -> int:
 
 
 def merge_with_phone(plan: OptimizationPlan, before: LayoutState) -> OptimizationPlan:
-    """Lay the plan's Dock and Page 1 over the phone's own layout, and keep the rest of the Home Screen.
+    """Lay the plan's Dock and Page 1 over the phone's own layout.
 
-    Page 1 widgets stay on top, unless the user chose others. What no longer fits goes to Page 2, not to App Library. Plans are saved
-    and sent as JSON, so they only name each item. preserve_items adds the phone's own data when writing.
+    Page 1 widgets stay on top, unless the user chose others. With keep_pages, the rest of the Home Screen stays, and what no longer
+    fits goes to Page 2. Otherwise only the apps worth a page stay, and the others go to App Library. Plans are saved and sent as JSON,
+    so they only name each item. preserve_items adds the phone's own data when writing.
     """
     layout = plan.target_layout
     icons: dict[str, AppItem] = {}
     for icon in app_icons(before):
-        icons.setdefault(icon.bundle_id, icon.model_copy(update={"raw": None}))
+        # iOS turns a second icon into the main one if it is the only one left, so without the other pages only main icons are used.
+        if plan.keep_pages or not icon.item_id:
+            icons.setdefault(icon.bundle_id, icon.model_copy(update={"raw": None}))
     used: set[str] = set()
 
     def planned(row: list[Any]) -> list[Any]:
@@ -408,13 +430,69 @@ def merge_with_phone(plan: OptimizationPlan, before: LayoutState) -> Optimizatio
         reversed(wanted), key=lambda item: (isinstance(item, AppItem) and item.bundle_id in plan.pinned, plan.worth(item)),
     )[:max(len(wanted) - room, 0)]
     dock, first = planned(layout.dock), planned([item for item in wanted if item not in leaving])
-    # A new folder with no spot is not made, so its apps stay where they are.
-    next_best = planned([item for item in wanted if item in leaving and isinstance(item, AppItem)])
-    left, *others = map(rest, before.pages or [[]])
-    others = [page for page in others if page]
+    rationale = plan.page_rationale
+    if plan.keep_pages:
+        # A new folder with no spot is not made, so its apps stay where they are.
+        next_best = planned([item for item in wanted if item in leaving and isinstance(item, AppItem)])
+        others = _keep_pages(plan, next_best, rest(before.dock), [rest(page) for page in before.pages or [[]]])
+    else:
+        others, rationale = _fewest_pages(plan, before, kept, set(used), planned([app for app in plan.ranking if app.bundle_id not in used]))
 
+    target = layout.model_copy(update={
+        "dock": dock, "pages": [[*(item.model_copy(update={"raw": None}) for item in kept), *first], *others], "smart_stacks_to_create": stacks,
+        "pins": [pin_apps(first, 8 if stacks else 0)] if layout.pins else [],
+    })
+    placed = placed_bundle_ids(target)
+    target.app_library = [app for app in layout.app_library if app.bundle_id not in placed]
+    return plan.model_copy(update={
+        "target_layout": target, "ascii_preview": render_ascii_layout(target), "fitted_to": fingerprint(before), "page_rationale": rationale,
+    })
+
+
+def _fill(pages: list[list[GridItem]], items: Iterable[GridItem]) -> list[list[GridItem]]:
+    """Put each item on the first page with room, and add a page when there is none."""
+    for item in items:
+        page = next((page for page in pages if cells([*page, item]) <= PAGE_CELLS), None)
+        if page is None:
+            pages.append(page := [])
+        page.append(item)
+    return pages
+
+
+def _fewest_pages(plan: OptimizationPlan, before: LayoutState, kept: list[GridItem], used: set[str], waiting: list[Any]) -> tuple[list[list[GridItem]], str]:
+    """The pages after Page 1: none, or one if it adds enough opens.
+
+    Widgets and web clips always keep a place, because App Library cannot hold them. The next most used apps fill the spots left there.
+    """
+    widgets = [
+        item.model_copy(update={"raw": None}) for page in before.pages for item in page
+        if isinstance(item, WidgetItem) and not any(item is widget for widget in kept)
+    ]
+    clips = [icon.model_copy(update={"raw": None}) for icon in app_icons(before) if icon.item_id == icon.bundle_id]
+    near, missed = (sum(plan.launches.get(bid, 0) for bid in ids) for ids in (used, [app.bundle_id for app in waiting]))
+    worth_it = missed > SECOND_PAGE_SHARE * (near + missed)
+    pages = _fill([], widgets) or [[]] * bool(clips or worth_it)
+    apps = waiting[:max(len(pages) * PAGE_CELLS - sum(map(cells, pages)) - len(clips), 0)]
+    pages = _fill(pages, [*apps, *clips])
+
+    has = f"has {plan.percent(used)}% of your app opens"
+    if not pages:
+        return [], f"One page is enough. It {has}. A second page would add {plan.percent(app.bundle_id for app in waiting[:PAGE_CELLS])}%."
+    others = "Page 2 adds" if len(pages) == 1 else f"Pages 2 to {len(pages) + 1} add"
+    note = f"Page 1 {has}. {others} {plan.percent(app.bundle_id for app in apps)}%."
+    if not worth_it:
+        note += " One page would be enough, but App Library cannot hold your other widgets and web shortcuts. Remove those on your iPhone if you do not need them."
+    return pages, note
+
+
+def _keep_pages(
+    plan: OptimizationPlan, next_best: list[Any], old_dock: list[Any], pages: list[list[Any]],
+) -> list[list[GridItem]]:
+    """The phone's own pages after Page 1, with what no longer fits on Page 1 put on Page 2."""
+    left, *others = pages
+    others = [page for page in others if page]
     second = [
-        *(item for item in left if isinstance(item, WidgetItem)), *next_best, *rest(before.dock),
+        *(item for item in left if isinstance(item, WidgetItem)), *next_best, *old_dock,
         *(item for item in left if not isinstance(item, WidgetItem)),
     ]
     if second:
@@ -432,21 +510,8 @@ def merge_with_phone(plan: OptimizationPlan, before: LayoutState) -> Optimizatio
                     others[0] = [*others[0], *(item for item in both if item in spill)]
         if len(others) + 2 <= MAX_PAGES:
             others.insert(0, [])
-        for item in sorted(second, key=lambda item: not isinstance(item, WidgetItem)):
-            page = next((page for page in others if cells([*page, item]) <= PAGE_CELLS), None)
-            if page is None:
-                others.append(page := [])
-            page.append(item)
-
-    target = layout.model_copy(update={
-        "dock": dock, "pages": [[*(item.model_copy(update={"raw": None}) for item in kept), *first], *others], "smart_stacks_to_create": stacks,
-        "pins": [pin_apps(first, 8 if stacks else 0)] if layout.pins else [],
-    })
-    placed = placed_bundle_ids(target)
-    target.app_library = [app for app in layout.app_library if app.bundle_id not in placed]
-    return plan.model_copy(update={
-        "target_layout": target, "ascii_preview": render_ascii_layout(target), "fitted_to": fingerprint(before),
-    })
+        _fill(others, sorted(second, key=lambda item: not isinstance(item, WidgetItem)))
+    return others
 
 
 def render_ascii_layout(layout: LayoutState) -> str:

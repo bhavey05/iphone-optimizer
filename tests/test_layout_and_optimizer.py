@@ -10,6 +10,7 @@ from iphone_optimizer.model.layout import (
     LayoutState,
     WidgetItem,
     WidgetSize,
+    app_icons,
     from_icon_state,
     layout_changes,
     layout_matches,
@@ -127,15 +128,15 @@ def test_optimizer_builds_data_driven_plan_respecting_exclusions() -> None:
     assert "DOCK:" in plan.ascii_preview
 
 
-def full_plan(stacks: int = 0, pinned: int = 0, apps: int = 40, folders: bool = False):
+def full_plan(stacks: int = 0, pinned: int = 0, apps: int = 40, folders: bool = False, keep_pages: bool = True, days: int = 28, step: int = 9):
     """Apps a0, a1, ... in order of use. The least used ones can be pinned."""
     ids = [f"a{i}" for i in range(apps)] + ["com.openai.chat", "com.google.Gemini"] * folders
-    metrics = [AppMetrics(bundle_id=bid, display_name=bid, opens=900 - 9 * i, manual_opens=900 - 9 * i) for i, bid in enumerate(ids)]
+    metrics = [AppMetrics(bundle_id=bid, display_name=bid, opens=max(900 - step * i, 3), manual_opens=max(900 - step * i, 3)) for i, bid in enumerate(ids)]
     glance = [AppMetrics(bundle_id=bid, display_name=bid, opens=0, manual_opens=0) for bid in ("com.apple.reminders", "com.apple.weather")]
     now = datetime.now(timezone.utc)
-    config = OptimizerConfig(smart_stacks=stacks, pin_on_page={f"a{apps - 1 - i}" for i in range(pinned)})
+    config = OptimizerConfig(smart_stacks=stacks, pin_on_page={f"a{apps - 1 - i}" for i in range(pinned)}, keep_pages=keep_pages)
     return OptimizerEngine(config).build_plan(BiomeSummary(
-        device_id="real", start_time=now, end_time=now, days=7, total_events=1, total_opens=1,
+        device_id="real", start_time=now, end_time=now, days=days, total_events=1, total_opens=1,
         apps=metrics, widget_candidates=glance, daily_friction_cost=1,
     ))
 
@@ -151,7 +152,7 @@ def test_only_real_searches_are_counted_as_searches() -> None:
         device_id="real", start_time=now, end_time=now, days=7, total_events=1, total_opens=1, apps=apps,
     ))
     assert plan.launches == {"mail": 60, "maps": 35, "tv": 5}
-    assert plan.impact(plan.target_layout) == {"one_tap_pct": 95, "searches_covered": 15, "searches": 20}
+    assert plan.one_tap(plan.target_layout) == 95 and plan.searches == {"maps": 15, "tv": 5}
 
 
 def test_a_folder_gets_a_spot_only_if_it_is_used_more_than_the_app_there() -> None:
@@ -276,10 +277,51 @@ def test_no_page_is_added_while_page_3_has_room() -> None:
     assert [item.key for item in layout.pages[2]] == ["c1", "A-5"] + [f"b{i}" for i in range(8, 23)]
 
 
+def test_other_pages_go_unless_a_second_one_adds_enough() -> None:
+    phone = phone_with("small")
+    phone.dock = [AppItem(bundle_id="old.dock"), AppItem(bundle_id="a1", item_id="A-1")]
+    phone.pages += [
+        [AppItem(bundle_id="a0"), AppItem(bundle_id="a1"), AppItem(bundle_id="unused")],
+        [FolderItem(display_name="Trips", pages=[[AppItem(bundle_id="a30"), AppItem(bundle_id="a39")]])],
+    ]
+    plan = full_plan(keep_pages=False)
+    merged = merge_with_phone(plan, phone)
+    layout = merged.target_layout
+    assert [names(row) for row in [layout.dock, *layout.pages]] == [
+        ["a0", "a1", "a2", "a3"], ["small"] + [f"a{i}" for i in range(4, 24)], [f"a{i}" for i in range(24, 40)],
+    ]
+    assert merged.page_rationale == "Page 1 has 66% of your app opens. Page 2 adds 34%."
+    # iOS makes a second icon the main one if it is the only one left, so only main icons stay.
+    assert not any(icon.item_id for icon in app_icons(layout))
+    changes = layout_changes(phone, layout, same_pages=False)
+    assert changes.to_app_library == ["old.dock", "unused"] and changes.duplicates == ["a1"] and changes.removed_folders == ["Trips"]
+    assert "a30: Trips folder, Page 3 -> Page 2" in changes.moves and not changes.renumbered
+    assert not any(line.startswith("a1:") for line in changes.moves), "it was in the Dock already"
+    assert layout_changes(layout, merge_with_phone(plan, layout).target_layout, same_pages=False).lines() == ["No apps change place."]
+
+    rarely = merge_with_phone(full_plan(keep_pages=False, step=40), phone)
+    assert len(rarely.target_layout.pages) == 1 and rarely.page_rationale.startswith("One page is enough. It has 100%")
+    kept = merge_with_phone(full_plan(keep_pages=False, step=40, days=13), phone)
+    assert kept.keep_pages and "unused" in placed_bundle_ids(kept.target_layout), "too little history to call an app unused"
+
+
+def test_widgets_and_web_clips_keep_a_place_when_the_other_pages_go() -> None:
+    phone = phone_with(*["small"] * 5)
+    clip = AppItem(bundle_id="c1", display_name="Recipes", item_id="c1")
+    phone.pages += [[AppItem(bundle_id="x"), WidgetItem(display_name="own", size="large", unique_identifier="own")], [FolderItem(display_name="Web", pages=[[clip]])]]
+    merged = merge_with_phone(full_plan(keep_pages=False, step=80), phone)
+    first, second = merged.target_layout.pages
+    assert names(first)[:4] == ["small"] * 4 and names(second)[:2] == ["small", "large"] and names(second)[-1] == "c1"
+    assert cells(second) == 24 and "App Library cannot hold" in merged.page_rationale and not validate_layout(merged.target_layout)
+    # Data from the phone finds its way back to every widget and web clip.
+    assert len([item for page in preserve_items(merged.target_layout, phone).pages for item in page if isinstance(item, WidgetItem)]) == 6
+
+
 def test_a_full_phone_says_what_to_do() -> None:
     phone = phone_with("large")
     phone.pages += [[AppItem(bundle_id=f"p{page}-{i}") for i in range(24)] for page in range(14)]
     assert "Move some apps to App Library" in validate_layout(merge_with_phone(full_plan(), phone).target_layout)[0]
+    assert not validate_layout(merge_with_phone(full_plan(keep_pages=False), phone).target_layout)
 
 
 def test_a_backup_is_restored_without_deleted_apps_and_with_the_web_clips_there_are_now() -> None:

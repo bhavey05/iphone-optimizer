@@ -145,7 +145,8 @@ def compile_steps(plan: OptimizationPlan, transport: TransportPlan) -> list[Exec
     if transport.uses_lockdown:
         add(
             "lockdown_apply",
-            "Replace the Dock and Page 1; keep Page 1 widgets on top, put what no longer fits on Page 2 and keep the other pages",
+            "Replace the Dock and Page 1; keep Page 1 widgets on top, put what no longer fits on Page 2 and keep the other pages"
+            if plan.keep_pages else "Replace the Dock and pages; keep every widget, and move the apps with no place on them to App Library",
             {"reserve_widget_gap": bool(target.smart_stacks_to_create)},
         )
     elif transport.uses_mirror:

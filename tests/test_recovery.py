@@ -208,6 +208,27 @@ async def test_the_review_shows_exactly_the_widgets_that_are_written(tmp_path, w
     assert widget_phone.raw == written
 
 
+async def test_other_pages_go_to_app_library_unless_they_are_kept(tmp_path, widget_phone, monkeypatch) -> None:
+    history = summary(com_apple_Maps=9, com_apple_Music=5, com_apple_camera=3).model_copy(update={"days": 28})
+    monkeypatch.setattr(service, "analyze_biome", lambda **kw: history)
+    monkeypatch.setattr(desktop, "discover_iphone_device_dir", lambda: tmp_path)
+    before = (await widget_phone.read_layout())[0]
+    widgets = {item.unique_identifier for page in before.pages for item in page if item.kind == "widget"}
+    leaving = placed_bundle_ids(before) - {"com.apple.Maps", "com.apple.Music", "com.apple.camera"}
+    assert leaving
+
+    async def analyze(**choice):
+        return await desktop.handle(desktop.Request(action="analyze", **choice), tmp_path)
+
+    review, apply = await review_and_apply(tmp_path, (await analyze())["plan"])
+    assert review["leaving"] == len(leaving) and review["changes"][0].startswith(f"Moves to App Library ({len(leaving)})")
+    assert (await analyze(keepPages=True))["leaving"] == 0
+    await apply()
+    after = (await widget_phone.read_layout())[0]
+    assert not leaving & placed_bundle_ids(after)
+    assert widgets == {item.unique_identifier for page in after.pages for item in page if item.kind == "widget"}
+
+
 async def test_a_widget_switch_moves_it_off_page_1_and_back(tmp_path, widget_phone, monkeypatch) -> None:
     monkeypatch.setattr(service, "analyze_biome", lambda **kw: summary(com_apple_Maps=9, com_apple_Music=5, com_apple_camera=3))
     monkeypatch.setattr(desktop, "discover_iphone_device_dir", lambda: tmp_path)

@@ -94,6 +94,7 @@ def build_optimization_plan(
     allow_on_home: list[str] | None = None,
     pin_in_dock: list[str] | None = None,
     pin_on_page: list[str] | None = None,
+    keep_pages: bool = False,
 ) -> tuple[BiomeSummary, OptimizationPlan]:
     allowed = {*(allow_on_home or []), *(pin_in_dock or []), *(pin_on_page or [])}
     kept = set(keep_in_library or [])
@@ -106,6 +107,7 @@ def build_optimization_plan(
         exclude_from_dock=set(exclude_from_dock or []),
         pin_in_dock=pin_in_dock or [],
         pin_on_page=set(pin_on_page or []),
+        keep_pages=keep_pages,
     )
     summary = analyze_biome(days=days, remote_root=remote_root)
     plan = OptimizerEngine(cfg).build_plan(summary)
@@ -216,7 +218,7 @@ async def run_apply(
             transport_plan = negotiate_transport(
                 caps, transport_plan.selected_mode, needs_widgets=False, needs_hidden_pages=bool(plan.target_layout.hidden_pages),
             )
-        changes = layout_changes(before, plan.target_layout, unavailable)
+        changes = layout_changes(before, plan.target_layout, unavailable, plan.keep_pages)
     mirror = MirrorTransport() if (transport_plan.uses_mirror and not dry_run) else None
     executor = HybridExecutor(state_dir=state_dir, lockdown=ld, mirror=mirror)
     executor.snapshot = snapshot

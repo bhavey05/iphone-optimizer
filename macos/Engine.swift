@@ -38,6 +38,8 @@ struct LayoutPlan: Decodable {
     let targetLayout: Layout
     let dockRationale: [String]
     let keptHiddenApps: [String]
+    let keepPages: Bool
+    let pageRationale: String
     var sample: Bool { deviceId == "sample-data" }
 }
 
@@ -66,6 +68,7 @@ struct Request: Encodable {
     var dock: [String] = []
     var page: [String] = []
     var widgets: [String: Bool] = [:]
+    var keepPages = false
     var plan: String?
     var device: String?
     var backup: String?
@@ -79,8 +82,8 @@ struct Reply: Decodable {
     let name, connection, device, message, error, lastSync, current, access, backup, code: String?
     let followups, steps: [String]?
     var changes: [String]?
-    var oneTap, searchesCovered: Int?
-    let oneTapNow, searches: Int?
+    var oneTap, leaving: Int?
+    let oneTapNow: Int?
     let apps: [AppUsage]?
     let icons: [String: String]?
     let backups: [Backup]?

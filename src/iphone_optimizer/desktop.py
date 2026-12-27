@@ -15,7 +15,17 @@ from pydantic import BaseModel, Field, StrictBool
 
 from .demo import DEMO_DEVICE, demo_plan
 from .executor.runner import DEFAULT_STATE_DIR, HybridExecutor, RunRecord, RunStatus, StepStatus, check_id, write_atomic
-from .model.layout import NEVER_ON_HOME_SCREEN, FolderItem, LayoutState, WidgetItem, app_icons, can_place, layout_changes, validate_layout
+from .model.layout import (
+    NEVER_ON_HOME_SCREEN,
+    FolderItem,
+    LayoutChanges,
+    LayoutState,
+    WidgetItem,
+    app_icons,
+    can_place,
+    layout_changes,
+    validate_layout,
+)
 from .optimizer.engine import OptimizationPlan, fit_to_device, merge_with_phone
 from .service import build_optimization_plan, paired_device, run_apply, run_restore, run_resume
 from .telemetry.biome import BUNDLE_FRIENDLY_NAMES, discover_iphone_device_dir, is_system_screen
@@ -34,6 +44,7 @@ class Request(BaseModel, extra="forbid"):
     dock: list[str] = Field(default_factory=list, max_length=4)
     page: list[str] = Field(default_factory=list)
     widgets: dict[str, StrictBool] = Field(default_factory=dict)
+    keepPages: StrictBool = False
     plan: str = ""
     device: str = ""
     backup: str = ""
@@ -87,11 +98,13 @@ async def _read_phone(phone: LockdownTransport, state_dir: Path) -> dict:
 
 
 def _impact(plan: OptimizationPlan, before: LayoutState | None) -> dict:
-    after = plan.impact(plan.target_layout)
     return {
-        "oneTap": after["one_tap_pct"], "oneTapNow": plan.impact(before)["one_tap_pct"] if before else None,
-        "searches": after["searches"], "searchesCovered": after["searches_covered"], "opens": sum(plan.launches.values()),
+        "oneTap": plan.one_tap(plan.target_layout), "oneTapNow": plan.one_tap(before) if before else None, "opens": sum(plan.launches.values()),
     }
+
+
+def _changes(changes: LayoutChanges | None) -> dict:
+    return {"changes": changes.lines(), "leaving": len(changes.to_app_library)} if changes else {"changes": []}
 
 
 async def _finish_apply(run: RunRecord) -> dict:
@@ -150,7 +163,7 @@ async def handle(request: Request, state_dir: Path = DEFAULT_STATE_DIR) -> dict:
                 return {"access": "empty"}
             summary, plan = build_optimization_plan(
                 request.days, keep_in_library=request.hidden, smart_stacks=request.stacks,
-                pin_in_dock=request.dock, pin_on_page=request.page,
+                pin_in_dock=request.dock, pin_on_page=request.page, keep_pages=request.keepPages,
             )
         except PermissionError:
             return {"access": "denied"}
@@ -164,7 +177,7 @@ async def handle(request: Request, state_dir: Path = DEFAULT_STATE_DIR) -> dict:
                 raise ValueError(" ".join(errors))
             on_phone = {
                 "fitted": fitted.model_dump_json(), "current": phone.layout.model_dump_json(), "phoneRead": phone.read.isoformat(),
-                "changes": layout_changes(phone.layout, fitted.target_layout, unavailable).lines(),
+                **_changes(layout_changes(phone.layout, fitted.target_layout, unavailable, fitted.keep_pages)),
             }
         return {
             "access": "ready",
@@ -237,7 +250,7 @@ async def handle(request: Request, state_dir: Path = DEFAULT_STATE_DIR) -> dict:
             # Apply exactly this plan: it uses only apps found on the phone.
             "plan": run.plan.model_dump_json(),
             "current": current, **_impact(run.plan, run.layout_before),
-            "changes": run.changes.lines() if run.changes else [],
+            **_changes(run.changes),
             "steps": [step.description for step in run.steps], "followups": run.manual_followups,
         }
     if not request.confirmed or not request.device:
