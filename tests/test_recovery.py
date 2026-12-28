@@ -470,7 +470,7 @@ def fail_once(screen: Screen, match, error: Exception):
 
 async def start(tmp_path, screen):
     ex = HybridExecutor(tmp_path, mirror=screen)
-    return ex, await ex.execute_plan(mirror_plan(), negotiate_transport(MIRROR), dry_run=False)
+    return ex, await ex.execute_plan(mirror_plan(), negotiate_transport(MIRROR, ExecutionMode.MIRROR), dry_run=False)
 
 
 async def test_a_pause_after_the_drop_does_not_add_the_app_twice(tmp_path) -> None:

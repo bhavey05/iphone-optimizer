@@ -49,6 +49,7 @@ from .transports.negotiator import (
     TransportCapabilities,
     TransportPlan,
     negotiate_transport,
+    no_phone,
 )
 
 
@@ -164,10 +165,10 @@ async def run_apply(
         raise ValueError("Invalid layout: " + "; ".join(errors))
     needs_widgets = bool(plan.target_layout.smart_stacks_to_create)
     caps = await probe_capabilities(remote_root=None, mode=mode)
-    if dry_run and mode == ExecutionMode.AUTO and not (caps.has_mirror or caps.has_any_lockdown):
+    if dry_run and mode == ExecutionMode.AUTO and not caps.has_any_lockdown:
         transport_plan = TransportPlan(
-            selected_mode=ExecutionMode.MIRROR, uses_mirror=True, preview_only=True,
-            rationale="Offline preview of Mirroring steps. No live transport detected.",
+            selected_mode=ExecutionMode.LOCKDOWN, uses_lockdown=True, preview_only=True,
+            rationale=f"Offline preview. {no_phone()}",
         )
     else:
         transport_plan = negotiate_transport(
