@@ -71,7 +71,7 @@ import AppKit
             var url = URLComponents(string: "https://itunes.apple.com/lookup")!
             url.queryItems = [URLQueryItem(name: "bundleId", value: batch.joined(separator: ",")),
                               URLQueryItem(name: "entity", value: "software"),
-                              URLQueryItem(name: "country", value: Locale.current.region?.identifier ?? "US")]
+                              URLQueryItem(name: "country", value: Self.country(Locale.current.region?.identifier))]
             guard let (data, _) = try? await URLSession.shared.data(from: url.url!),
                   let found = try? JSONDecoder().decode(Lookup.self, from: data) else {
                 asked.subtract(batch)
@@ -104,6 +104,12 @@ import AppKit
     }
 
     private func store(_ image: NSImage, _ id: String) { images[id] = image }
+
+    /// A Mac with no region set reports "001" (world), which Apple's lookup rejects.
+    static func country(_ region: String?) -> String {
+        guard let region, region.count == 2, region.allSatisfy({ $0.isASCII && $0.isLetter }) else { return "US" }
+        return region
+    }
 
     /// "Lyft Bike - Bay Area" is listed with a tagline that the Home Screen does not show.
     static func label(_ title: String, id: String) -> String {
