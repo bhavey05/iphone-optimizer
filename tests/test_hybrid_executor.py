@@ -32,7 +32,7 @@ def _sample_plan() -> OptimizationPlan:
     )
 
 
-def test_transport_negotiator_prefers_hybrid_and_defaults_cable_free() -> None:
+def test_transport_negotiator_prefers_hybrid_and_never_picks_mirroring_alone() -> None:
     wifi_dev = LockdownDeviceInfo(udid="WIFI-001", connection_type="Network")
     mirror_ok = MirrorHealth(installed=True, doctor_ok=True, screen_live=True, summary="ok")
     mirror_off = MirrorHealth(installed=False, doctor_ok=False, summary="missing")
@@ -47,8 +47,13 @@ def test_transport_negotiator_prefers_hybrid_and_defaults_cable_free() -> None:
     )
     assert bulk.selected_mode == ExecutionMode.LOCKDOWN and not bulk.uses_mirror
 
-    # 2. Mirror only (no USB/Wi-Fi pairing) -> MIRROR (zero-USB consumer default)
-    tp2 = negotiate_transport(TransportCapabilities(lockdown_devices=[], mirror=mirror_ok))
+    # 2. Mirror only (no paired phone) -> never picked automatically, only when asked for by name
+    with pytest.raises(RuntimeError, match="No trusted iPhone found. Connect one by USB.*--mode mirror"):
+        negotiate_transport(TransportCapabilities(lockdown_devices=[], mirror=mirror_ok))
+    with pytest.raises(RuntimeError, match="Connect one by USB") as nothing:
+        negotiate_transport(TransportCapabilities(lockdown_devices=[], mirror=mirror_off))
+    assert "mirror" not in str(nothing.value).lower()
+    tp2 = negotiate_transport(TransportCapabilities(lockdown_devices=[], mirror=mirror_ok), ExecutionMode.MIRROR)
     assert tp2.selected_mode == ExecutionMode.MIRROR
     assert not tp2.uses_lockdown and tp2.uses_mirror
 

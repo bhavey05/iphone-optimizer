@@ -38,6 +38,9 @@ class TransportCapabilities(BaseModel):
         return self.mirror.installed and self.mirror.doctor_ok
 
 
+NO_PHONE = "No trusted iPhone found. Connect one by USB, unlock it and tap Trust, or turn on Finder Wi-Fi sync."
+
+
 class TransportPlan(BaseModel):
     selected_mode: ExecutionMode
     preview_only: bool = False
@@ -54,7 +57,7 @@ def negotiate_transport(
     needs_widgets: bool = True,
     needs_hidden_pages: bool = True,
 ) -> TransportPlan:
-    """Pick the fastest reliable transport without ever requiring a USB cable."""
+    """Pick the fastest reliable transport. Mirroring alone is used only when asked for by name."""
     if requested != ExecutionMode.MIRROR and len({dev.udid for dev in caps.lockdown_devices}) > 1:
         raise RuntimeError("Multiple paired devices detected. Disconnect all but the target iPhone or use --mode mirror.")
     best_ld = caps.lockdown_devices[0] if caps.lockdown_devices else None
@@ -87,8 +90,7 @@ def negotiate_transport(
     ):
         if not best_ld:
             raise RuntimeError(
-                "No trusted iPhone found. Connect one by USB, unlock it and tap Trust, or turn on Finder Wi-Fi sync."
-                if find_spec("pymobiledevice3") else
+                NO_PHONE if find_spec("pymobiledevice3") else
                 "The device driver is missing. Install the `lockdown` extra, then connect a trusted iPhone."
             )
         followups: list[str] = []
@@ -118,18 +120,7 @@ def negotiate_transport(
                 "+ iPhone Mirroring (widgets and hidden pages)."
             ),
         )
-    # 2. If only Mirroring -> MIRROR (zero-USB consumer default!)
-    if caps.has_mirror:
-        return TransportPlan(
-            selected_mode=ExecutionMode.MIRROR,
-            uses_lockdown=False,
-            uses_mirror=True,
-            rationale=(
-                "Auto-selected MIRROR (zero-USB default): no Wi-Fi/USB Lockdown device detected, "
-                "using cable-free iPhone Mirroring."
-            ),
-        )
-    # 3. If only Lockdown -> LOCKDOWN + manual checklist
+    # 2. If only Lockdown -> LOCKDOWN + manual checklist
     if best_ld:
         followups = []
         if needs_widgets:
@@ -145,7 +136,5 @@ def negotiate_transport(
             manual_followups=followups,
         )
 
-    raise RuntimeError(
-        "No execution transport available. Open iPhone Mirroring on your Mac (zero USB required) "
-        "or enable Wi-Fi Sync / plug in via USB."
-    )
+    # 3. No paired phone. Mirroring alone is never picked: it stopped before moving anything on a real iPhone.
+    raise RuntimeError(NO_PHONE + (" To try iPhone Mirroring anyway, pass --mode mirror." if caps.has_mirror else ""))

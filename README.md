@@ -73,12 +73,12 @@ Most iPhone layout tools either require plugging in a USB cable, only count page
          │                      Smart Stacks, reserved grid gaps (fixedLocations),
          │                      App Library exclusions and widget suggestions
          ▼
-  [Transport Negotiator]       (zero USB cable required)
+  [Transport Negotiator]       (needs a paired iPhone: USB or Wi-Fi sync)
          ├── Wi-Fi/USB Lockdown + Mirroring ──► HYBRID
          │     1. Back up and write the layout, then compare the readback
          │     2. Use iPhone Mirroring to add widgets; stack manually
-         ├── iPhone Mirroring only (default) ─► MIRROR (100% wireless)
-         └── Lockdown only ───────────────────► LOCKDOWN + manual widget checklist
+         ├── Lockdown only ───────────────────► LOCKDOWN + manual widget checklist
+         └── No paired phone ─────────────────► stops: connect the iPhone (MIRROR only with --mode mirror)
          │
          ▼
   [Checkpointed Executor] ───► Persists every step to ~/.iphone-optimizer/runs/
@@ -206,14 +206,14 @@ iphone-opt setup --client generic         # Zed, Cline, Goose, or any stdio MCP 
 
 ## Live editing and recovery
 
-Only `apply --confirm` starts a live run. `apply` alone previews the steps without creating a resumable checkpoint. With a paired phone it also reads the current layout, lists what would move, and skips apps that are no longer installed. If no transport is available, `auto` shows an offline Mirroring preview. Preview again after connecting. A saved plan fixes the layout, not the transport: specify the same `--mode` for preview and execution. Keep only the intended phone connected. If it is attached by USB and Wi-Fi, USB is used. Check `doctor` and `analyze` if several devices sync Screen Time; the richest matching stream is selected heuristically.
+Only `apply --confirm` starts a live run. `apply` alone previews the steps without creating a resumable checkpoint. With a paired phone it also reads the current layout, lists what would move, and skips apps that are no longer installed. If no paired phone is found, `auto` shows an offline preview and tells you to connect one. Preview again after connecting. A saved plan fixes the layout, not the transport: specify the same `--mode` for preview and execution. Keep only the intended phone connected. If it is attached by USB and Wi-Fi, USB is used. Check `doctor` and `analyze` if several devices sync Screen Time; the richest matching stream is selected heuristically.
 
 | Mode | Setup | What to expect |
 | --- | --- | --- |
 | `lockdown` | Install the `lockdown` extra. Trust the Mac, then use USB or Finder's “Show this iPhone when on Wi-Fi”. | Replaces the Dock and pages. Widgets on your first page stay at the top of Page 1 if they fit, and the others go to Page 2. Apps that do not earn a place on one or two pages move to App Library. With `--keep-pages`, only apps you name with `--keep-hidden` do. Add new widgets manually. |
 | `mirror` | Install `mirroir-mcp` (`brew install jfarcand/tap/mirroir-mcp`), grant Screen Recording and Accessibility, open iPhone Mirroring and run `mirroir doctor`. | Gesture automation expects English labels and a 326×720 view with one visible Home Screen page next to App Library. It cannot verify exact placement, clear existing icons, or restore the original layout. |
 | `hybrid` | Both transports on the same phone. | Lockdown writes the layout, then Mirroring adds suggested widgets. Drag widgets together manually to finish stacks. |
-| `auto` | Default; checks available transports. | Uses Lockdown alone if no Mirroring steps are needed. Otherwise prefers hybrid, then Mirroring, then Lockdown. |
+| `auto` | Default; checks available transports. | Uses Lockdown alone if no Mirroring steps are needed. Otherwise prefers hybrid, then Lockdown. With no paired phone it stops and asks you to connect one; it never picks Mirroring alone. |
 
 These interfaces depend on iOS and macOS versions. Keep an independent backup before live edits. Check the phone after any interrupted step. **Paused** and **interrupted** runs can resume: after a lost connection, `resume` reads the phone first and does not write again if the layout is already there. A Mirroring gesture that stopped partway is never repeated; you are asked to check it instead. Only one live change can run at a time. If a run fails, inspect the phone and backup before starting another run.
 

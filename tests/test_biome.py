@@ -190,6 +190,6 @@ def test_synced_history_to_saved_plan_and_offline_preview(tmp_path, monkeypatch)
     assert all(item["bundle_id"] != "com.example.app0" for item in layout["dock"])
     monkeypatch.setattr(cli, "build_optimization_plan", lambda *args: pytest.fail("replanned"))
     result = runner.invoke(cli.app, ["apply", "--plan", saved])
-    assert result.exit_code == 0 and "Offline preview" in result.output
+    assert result.exit_code == 0 and "Transport: lockdown — Offline preview. No trusted iPhone found" in result.output
     result = runner.invoke(cli.app, ["apply", "--plan", saved, "--confirm"])
-    assert result.exit_code == 1 and "No execution transport" in result.output
+    assert result.exit_code == 1 and "No trusted iPhone found" in result.output
