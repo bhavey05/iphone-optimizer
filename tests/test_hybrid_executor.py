@@ -13,7 +13,7 @@ from iphone_optimizer import service
 from iphone_optimizer.executor.runner import HybridExecutor, RunStatus, StepStatus
 from iphone_optimizer.model.layout import AppItem, LayoutState, SmartStackSpec, WidgetItem
 from iphone_optimizer.optimizer.engine import OptimizationPlan
-from iphone_optimizer.transports import lockdown
+from iphone_optimizer.transports import lockdown, negotiator
 from iphone_optimizer.transports.lockdown import LockdownDeviceInfo, LockdownTransport
 from iphone_optimizer.transports.mirror import HumanActionRequired, MirrorHealth, MirrorTransport, PauseReason
 from iphone_optimizer.transports.negotiator import ExecutionMode, TransportCapabilities, negotiate_transport
@@ -32,7 +32,7 @@ def _sample_plan() -> OptimizationPlan:
     )
 
 
-def test_transport_negotiator_prefers_hybrid_and_never_picks_mirroring_alone() -> None:
+def test_transport_negotiator_prefers_hybrid_and_never_picks_mirroring_alone(monkeypatch) -> None:
     wifi_dev = LockdownDeviceInfo(udid="WIFI-001", connection_type="Network")
     mirror_ok = MirrorHealth(installed=True, doctor_ok=True, screen_live=True, summary="ok")
     mirror_off = MirrorHealth(installed=False, doctor_ok=False, summary="missing")
@@ -53,6 +53,9 @@ def test_transport_negotiator_prefers_hybrid_and_never_picks_mirroring_alone() -
     with pytest.raises(RuntimeError, match="Connect one by USB") as nothing:
         negotiate_transport(TransportCapabilities(lockdown_devices=[], mirror=mirror_off))
     assert "mirror" not in str(nothing.value).lower()
+    monkeypatch.setattr(negotiator, "find_spec", lambda name: None)
+    with pytest.raises(RuntimeError, match="device driver is missing"):
+        negotiate_transport(TransportCapabilities(lockdown_devices=[], mirror=mirror_off))
     tp2 = negotiate_transport(TransportCapabilities(lockdown_devices=[], mirror=mirror_ok), ExecutionMode.MIRROR)
     assert tp2.selected_mode == ExecutionMode.MIRROR
     assert not tp2.uses_lockdown and tp2.uses_mirror

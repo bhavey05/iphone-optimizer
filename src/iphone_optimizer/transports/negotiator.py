@@ -38,7 +38,11 @@ class TransportCapabilities(BaseModel):
         return self.mirror.installed and self.mirror.doctor_ok
 
 
-NO_PHONE = "No trusted iPhone found. Connect one by USB, unlock it and tap Trust, or turn on Finder Wi-Fi sync."
+def no_phone() -> str:
+    """What to tell the user when no paired iPhone was found."""
+    if find_spec("pymobiledevice3"):
+        return "No trusted iPhone found. Connect one by USB, unlock it and tap Trust, or turn on Finder Wi-Fi sync."
+    return "The device driver is missing. Install the `lockdown` extra, then connect a trusted iPhone."
 
 
 class TransportPlan(BaseModel):
@@ -89,10 +93,7 @@ def negotiate_transport(
         requested == ExecutionMode.AUTO and best_ld and not (needs_widgets or needs_hidden_pages)
     ):
         if not best_ld:
-            raise RuntimeError(
-                NO_PHONE if find_spec("pymobiledevice3") else
-                "The device driver is missing. Install the `lockdown` extra, then connect a trusted iPhone."
-            )
+            raise RuntimeError(no_phone())
         followups: list[str] = []
         if needs_widgets:
             followups.append("Add/stack Smart Stack widgets into the reserved top 2 rows on Page 1.")
@@ -137,4 +138,4 @@ def negotiate_transport(
         )
 
     # 3. No paired phone. Mirroring alone is never picked: it stopped before moving anything on a real iPhone.
-    raise RuntimeError(NO_PHONE + (" To try iPhone Mirroring anyway, pass --mode mirror." if caps.has_mirror else ""))
+    raise RuntimeError(no_phone() + (" To try iPhone Mirroring anyway, pass --mode mirror." if caps.has_mirror else ""))

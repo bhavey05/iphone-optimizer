@@ -47,9 +47,9 @@ from .transports.mirror import MirrorHealth, MirrorTransport
 from .transports.negotiator import (
     ExecutionMode,
     TransportCapabilities,
-    NO_PHONE,
     TransportPlan,
     negotiate_transport,
+    no_phone,
 )
 
 
@@ -168,7 +168,7 @@ async def run_apply(
     if dry_run and mode == ExecutionMode.AUTO and not caps.has_any_lockdown:
         transport_plan = TransportPlan(
             selected_mode=ExecutionMode.LOCKDOWN, uses_lockdown=True, preview_only=True,
-            rationale=f"Offline preview. {NO_PHONE}",
+            rationale=f"Offline preview. {no_phone()}",
         )
     else:
         transport_plan = negotiate_transport(
